@@ -58,10 +58,10 @@ jobs:
           tar -xzf "${tmp}/${archive}" -C "${HOME}/.local/blood"
           rm -rf "${tmp}"
           "${HOME}/.local/blood/blood" --version
+          echo "${HOME}/.local/blood" >> "${GITHUB_PATH}"
 
       - name: Build and test
         env:
-          BLOOD: ${{ runner.home }}/.local/blood/blood
           BLOOD_CPU: ${{ matrix.blood_cpu }}
         run: make test
 
