@@ -558,7 +558,16 @@ class CLI(unittest.TestCase):
         subprocess.run(["hdiutil", "create", "-quiet", "-size", "8m", "-fs", filesystem, image], check=True)
         mount.mkdir()
         subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", mount, image], check=True)
-        self.addCleanup(subprocess.run, ["hdiutil", "detach", "-quiet", "-force", mount], check=True)
+        def detach():
+            for attempt in range(5):
+                res = subprocess.run(["hdiutil", "detach", "-quiet", "-force", mount])
+                if res.returncode == 0 or not mount.exists():
+                    return
+                if attempt == 4:
+                    res.check_returncode()
+                time.sleep(0.5)
+
+        self.addCleanup(detach)
         return mount
 
     @unittest.skipUnless(sys.platform == "darwin", "needs hdiutil")
