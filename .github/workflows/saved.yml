@@ -1,0 +1,39 @@
+# Adds up the sizes people comment on the issue labelled "saved" and puts the total in its title.
+name: Saved
+
+on:
+  issue_comment:
+    types: [created, edited, deleted]
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+concurrency: saved
+
+jobs:
+  total:
+    if: ${{ !github.event.issue || contains(github.event.issue.labels.*.name, 'saved') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Add up the comments
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          issue=$(gh issue list --label saved --json number --jq '.[0].number')
+          # The first size in each comment counts. Quoted lines and anything over 10 TB don't.
+          tally=$(gh api --paginate "repos/${GH_REPO}/issues/${issue}/comments?per_page=100" | jq -rs '
+            def bytes: {K: 1, M: 2, G: 3, T: 4}[.unit | ascii_upcase] as $power
+              | (.number | gsub(","; ".") | tonumber) * pow(if .binary then 1024 else 1000 end; $power);
+            def round2: . * 100 | round / 100;
+            [ add // [] | .[] | select(.user.type != "Bot")
+              | (.body | split("\n") | map(select(test("^\\s*>") | not)) | join("\n")
+                | capture("(?<![\\d.,])(?<number>\\d+([.,]\\d+)?)\\s*(?<unit>[KMGT])(?<binary>i)?B\\b"; "i") | bytes) as $bytes
+              | select($bytes <= 10e12) | {who: .user.login, $bytes} ]
+            | (map(.bytes) | add // 0) as $sum | (map(.who) | unique | length) as $people
+            | if $people == 0 then ""
+              else " \(if $sum < 1e12 then "\($sum / 1e9 | round2) GB" else "\($sum / 1e12 | round2) TB" end) so far, from \($people) \(if $people == 1 then "person" else "people" end)."
+              end')
+          gh issue edit "${issue}" --title "How much did npmassacre save you?${tally}"

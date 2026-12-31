@@ -17,7 +17,11 @@ Prebuilt binaries (`macos-arm64`, `linux-arm64`, `linux-x86_64`) are also on [Gi
 
 ## macOS menu bar
 
-[Download for Mac](https://npmassacre.com/npmassacre.dmg) (Apple silicon, macOS 15 or later) and drag the app to Applications. macOS blocks the first launch because Apple hasn't notarized the app yet. Try to open it once, then click Open Anyway in System Settings, under Privacy & Security.
+[Download for Mac](https://npmassacre.com/npmassacre.dmg) (Apple silicon, macOS 15 or later) and drag the app to Applications. Apple certification is coming soon. Until then, macOS blocks the first launch. Do this once ([see pictures](https://npmassacre.com/#install)):
+
+1. Open npmassacre. Click **Done**, not Move to Trash.
+2. In **System Settings**, open **Privacy & Security** and scroll down.
+3. Click **Open Anyway**, then **Open Anyway** again.
 
 To build and launch it yourself, use the [source build tools](#build-from-source) and Swift 6.
 
@@ -68,6 +72,10 @@ Defaults to the current directory (or pass `-d <path>`). Piping stdin/stdout or 
 Deletion is permanent. Confirm with `y` + `Enter` after reviewing the full paths.
 
 Rows marked `[?]` have no sibling `package.json` and must be marked one by one. Rows marked `[!]` contain another mount and can't be selected. Before deleting, `npmassacre` re-checks each folder's identity and never follows symlinks or crosses filesystems.
+
+## How much did you save?
+
+[Comment your number](https://github.com/lndgalante/npmassacre/issues/1), like `12.4 GB`. The issue's title keeps everyone's total.
 
 ## Benchmarks
 
