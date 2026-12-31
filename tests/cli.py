@@ -560,8 +560,10 @@ class CLI(unittest.TestCase):
         subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", mount, image], check=True)
         def detach():
             for attempt in range(5):
+                if not os.path.ismount(mount):
+                    return
                 res = subprocess.run(["hdiutil", "detach", "-quiet", "-force", mount])
-                if res.returncode == 0 or not mount.exists():
+                if res.returncode == 0 or not os.path.ismount(mount):
                     return
                 if attempt == 4:
                     res.check_returncode()
