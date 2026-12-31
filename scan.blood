@@ -1,174 +1,299 @@
 namespace npmassacre
 
 priv const MODULES: str = "node_modules"
-priv const DEPTH_LIMIT: u64 = 256
+// Directory reads contend for locks inside the kernel. With a warm cache, more
+// threads than this take longer on macOS, not less.
 priv const WORKERS: u64 = 5
+// A worker offers longer lists at once, which keeps all of them in one project.
+// Disks without a warm cache read neighbors faster.
+priv const SHARE: u64 = 48
+priv const CHUNK: u64 = 32768
+// The longest path that one call takes, PATH_MAX without its final zero.
+priv const LONGEST: u64 = 1023
 priv const DT_UNKNOWN: u8 = 0
 priv const DT_DIR: u8 = 4
-priv const DT_LNK: u8 = 10
+priv const O_NOFOLLOW_ANY: i32 = 0x2000_0000
+
+// A folder to read. Its path starts below the root of the walk, so a queued
+// job holds no descriptor and nesting has no limit.
+pub struct Job {
+    path: Vec<u8> = []
+    // The installation that this folder counts toward.
+    item: Option<u64> = .None
+}
+
+// Work that one worker offers to the others. Siblings contend for locks in the
+// kernel, so a worker stays below its own folders. It offers the rest when
+// another one is out of work or the list gets long.
+pub linear struct Queue {
+    jobs: std.sync.Mutex<Vec<Job>>
+    ready: std.sync.Semaphore
+    // Workers that started, and those out of work. The second count changes only
+    // while the jobs are locked.
+    workers: std.sync.Atomic<u64>
+    waiting: std.sync.Atomic<u64>
+}
+
+pub fn Queue.new() -> Queue {
+    Queue {
+        jobs: std.sync.Mutex.new([Job {}])
+        ready: std.sync.Semaphore.new(0)
+        workers: std.sync.Atomic.new(0u64)
+        waiting: std.sync.Atomic.new(0u64)
+    }
+}
+
+// Every worker enters once. The system can refuse to start all of them, so
+// nobody waits for one that has not entered.
+pub fn Queue.enter(queue: Queue) { let _ = queue.workers.fetch_add(1, .Relaxed) }
+
+pub fn Queue.close(move queue: Queue) {
+    let Queue { jobs, .. } = move queue
+    let _ = std.sync.Mutex.into_inner(move jobs)
+}
+
+// Takes the next folder, newest first. What a worker does not finish stays in
+// its own list. Returns None to every worker once all are out of work.
+pub fn Queue.next(queue: Queue, mut own: Vec<Job>) -> Option<Job> {
+    let next = (try own.pop()).ok()
+    if own.len() > SHARE || (!own.is_empty() && queue.waiting.load(.Relaxed) > 0) {
+        let woken = queue.jobs.with { mut jobs =>
+            jobs.append_move(std.mem.take(mut own))
+            let n = std.num.min(queue.waiting.load(.Relaxed), jobs.len())
+            let _ = queue.waiting.fetch_sub(n, .Relaxed)
+            n
+        }
+        queue.ready.release(woken)
+    }
+    if next.is_some() { return move next }
+    loop {
+        let last = false
+        let job = queue.jobs.with { mut jobs =>
+            let job = (try jobs.pop()).ok()
+            if job.is_none() { last = queue.waiting.fetch_add(1, .Relaxed) + 1 >= queue.workers.load(.Relaxed) }
+            job
+        }
+        if job.is_some() { return move job }
+        if last {
+            // Wake the others, which then count themselves again and leave too.
+            queue.ready.release(WORKERS)
+            return .None
+        }
+        queue.ready.acquire(1)
+    }
+}
 
 priv struct Target {
     project: str
     id: Option<std.sys.FileId> = .None
     changed: i64 = 0
-    size: Option<u64> = .None
+    size: u64 = 0
+    // Folders not measured. Only a finished scan with no failures gets to 0.
+    pending: u64 = 0
     error: str = ""
+    // No package.json explains this folder.
+    stray: bool = false
     marked: bool = false
+}
+
+priv struct Found {
+    items: Vec<Target> = []
+    // What the scan could not read, and what it left out on purpose.
+    warnings: Vec<str> = []
+    volumes: Vec<str> = []
+}
+
+pub struct Scan {
+    base: str
+    // The Library and dot folders in HOME belong to applications.
+    home: Option<std.sys.FileId>
+    device: u64
+    sizes: bool
+    interactive: bool
+    stopped: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    found: std.sync.Mutex<Found> = std.sync.Mutex.new(Found {})
+}
+
+pub fn Scan.close(move scan: Scan) {
+    let Scan { found, .. } = move scan
+    let _ = std.sync.Mutex.into_inner(move found)
 }
 
 priv fn target_path(item: Target, base: str) -> str {
     std.path.join(std.path.join(base, item.project), MODULES)
 }
 
-priv struct Progress {
-    sizes: bool = true
-    interactive: bool = false
-    found: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
-    stopped: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+priv fn join(parent: [u8], name: [u8]) -> Vec<u8> {
+    let path = Vec.with_capacity<u8>(parent.len() + 1 + name.len())
+    path.push_bytes(parent)
+    if !parent.is_empty() { path.push('/') }
+    path.push_bytes(name)
+    path
 }
 
-// Keep the live directory cursors and size walk separate so a worker can
-// reuse its buffers across an entire sequence of projects.
-priv struct Scratch {
-    dirs: Vec<std.bytes.Bytes> = []
-    sizes: Vec<std.bytes.Bytes> = []
+// Opens a folder below the root without following links. Here only macOS checks
+// a whole path at once. Elsewhere, strict opens step through one name at a time,
+// and others check the last name only. That is enough to scan, because removal
+// opens strictly and verifies the folder again.
+priv fn open_below(root: std.os.DirFd, path: [u8], strict: bool) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    if path.is_empty() { return root.open_dir_at_nofollow(".")? }
+    let macos = std.os.target() is .MacOs
+    let flags = std.os.O_RDONLY | std.os.o_directory() | (if macos { O_NOFOLLOW_ANY } else { std.os.o_nofollow() })
+    let limit = if macos || !strict { LONGEST } else { 0 }
+    let end = hop(path, 0, limit)
+    let dir = std.os.DirFd.from_raw(std.os.into_raw(root.open_at_bytes(path[..end], flags, 0)?))
+    errdefer dir.close_quiet()
+    while end < path.len() {
+        let at = end + 1
+        end = hop(path, at, limit)
+        let next = std.os.DirFd.from_raw(std.os.into_raw(dir.open_at_bytes(path[at..end], flags, 0)?))
+        std.mem.replace(mut dir, move next).close_quiet()
+    }
+    dir
 }
 
-priv struct Scan {
-    found: Vec<Target> = []
-    warnings: Vec<str> = []
-    cancelled: bool = false
+// The end of the longest run of whole names within the limit, or of one name.
+priv fn hop(path: [u8], at: u64, limit: u64) -> u64 {
+    if path.len() - at <= limit { return path.len() }
+    let end = at + limit
+    while end > at && path[end] != '/' { end -= 1 }
+    if end > at { end } else { std.bytes.find_byte(path, at, path.len(), '/') }
 }
 
+// Some filesystems leave d_type unset. An entry that is already gone is no folder.
+priv fn is_dir(dir: std.os.DirFd, buf: std.bytes.Bytes, entry: std.os.RawDirent) -> bool
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    if entry.dtype != DT_UNKNOWN { return entry.dtype == DT_DIR }
+    let st = std.sys.zero_stat()
+    dir.fstatat_in(buf, entry.name_off, entry.name_len, mut st, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return false
+        _ => ?
+    }
+    std.sys.stat_meta(st).kind == .Dir
+}
+
+// Tool state, caches and version control never hold projects.
 priv fn ignored(name: str) -> bool {
     match name {
         ".git" | ".hg" | ".svn" | ".fossil" | ".Trash" | ".Trashes" |
-        ".Spotlight-V100" | ".fseventsd" | ".cache" | ".deno" |
-        ".npm" | ".pnpm-store" | ".yarn" | ".bun" | ".nvm" | ".volta" |
-        ".asdf" | ".rustup" | ".venv" | ".vscode" | ".vscode-server" |
-        ".idea" | ".rbenv" | ".pyenv" | ".rvm" | "__pycache__" => true
-        _ => name.ends_with(".app")
+        ".Spotlight-V100" | ".fseventsd" | "$$RECYCLE.BIN" | "System Volume Information" |
+        ".cache" | ".deno" | ".npm" | ".pnpm-store" | ".yarn" | ".bun" | ".nvm" | ".volta" |
+        ".asdf" | ".rustup" | ".rbenv" | ".pyenv" | ".rvm" | ".venv" | "venv" | "__pycache__" |
+        ".vscode" | ".vscode-server" | ".idea" | ".vs" | ".settings" => true
+        _ => false
     }
 }
 
-// Skip ordinary files using d_type before decoding or allocating their names.
-// Some filesystems return DT_UNKNOWN, which needs a non-following stat.
-priv fn next_dir(dir: std.os.DirFd, mut cur: std.os.DirCursor, mut buf: std.bytes.Bytes) -> Option<str>
+priv fn explore(dir: std.os.DirFd, st: std.sys.CStat, job: Job, scan: Scan, mut found: Vec<Job>, mut buf: std.bytes.Bytes)
     needs { std.os.Libc } fails { std.os.Errno }
 {
-    while cur.next(dir, mut buf, 8192)? is .Some(entry) {
-        if entry.dtype != DT_DIR && entry.dtype != DT_UNKNOWN { continue }
-        let raw = buf.view_range(entry.name_off, entry.name_off + entry.name_len)
-        let name = std.bytes.to_str(raw) catch { std.Malformed { .. } => continue }
-        if ignored(name) { continue }
-        if entry.dtype == DT_UNKNOWN {
-            let st = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?
-            if std.sys.stat_meta(st).kind != .Dir { continue }
-        }
-        return .Some(move name)
-    }
-    .None
-}
-
-priv fn record(
-    dir: std.os.DirFd, project: str, progress: Progress,
-    mut scan: Scan, mut buffers: Vec<std.bytes.Bytes>
-) needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
-    let item = Target { project: project.clone() }
-    if progress.interactive {
-        let _ = progress.found.fetch_add(1, .Relaxed)
-    }
-    // A read-only path listing can stop at the directory entry. Only the
-    // picker needs a fingerprint to validate again after confirmation.
-    try {
-        if progress.sizes {
-            let child = dir.open_dir_at_nofollow(MODULES)?
-            defer child.close_quiet()
-            if progress.interactive { identify(child.borrow().fstat()?, mut item)? }
-            item.size = .Some(parallel_usage(child, progress, true, mut buffers)?)
-        } else if progress.interactive {
-            identify(dir.fstatat(MODULES, std.os.AT_SYMLINK_NOFOLLOW)?, mut item)?
-        }
-    } catch {
-        e => { item.error = e.message() }
-    }
-    scan.found.push(move item)
-}
-
-priv fn identify(st: std.sys.CStat, mut item: Target) fails { std.os.Errno } {
-    let meta = std.sys.stat_meta(st)
-    if meta.kind != .Dir || meta.file_id().is_none() { fail std.os.Errno { code: std.os.EIO } }
-    item.id = meta.file_id()
-    item.changed = meta.changed.ns
-}
-
-priv fn inspect(
-    dir: std.os.DirFd, project: str, name: str, depth: u64, progress: Progress,
-    mut scan: Scan, mut scratch: Scratch
-) needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
-    if progress.stopped.load(.Relaxed) { return }
-    if name == MODULES {
-        record(dir, project, progress, mut scan, mut scratch.sizes)
-        return
-    }
-    let path = std.path.join(project, name)
-    if depth >= DEPTH_LIMIT {
-        scan.warnings.push("$path (scan depth exceeds $DEPTH_LIMIT directories)")
-        return
-    }
-    try {
-        let sub = dir.open_dir_at_nofollow(name)?
-        defer sub.close_quiet()
-        if scratch.dirs.len() <= depth { scratch.dirs.push(std.bytes.Bytes.new()) }
-        let cur = std.os.DirCursor.new()
-        while next_dir(sub, mut cur, mut scratch.dirs[depth])? is .Some(leaf) {
-            if progress.stopped.load(.Relaxed) { break }
-            inspect(sub, path, leaf, depth + 1, progress, mut scan, mut scratch)
-        }
-    } catch {
-        e => scan.warnings.push("$path (${e.message()})")
-    }
-}
-
-priv fn discover(root: std.os.DirFd, progress: Progress) -> Scan
-    needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.os.Errno }
-{
-    let dirs: Vec<str> = []
+    // An application bundle ships the dependencies that it needs to run.
+    let n = job.path.len()
+    if n > 4 && std.bytes.eq_ignore_ascii_case(job.path, n - 4, n, ".app") && dir.access_bytes(b"Contents/Info.plist", 0) { return }
+    let home = scan.home.is_some() && std.sys.stat_meta(st).file_id() == scan.home
+    // Firmlinks show the data volume a second time below /System.
+    let system = scan.base == "/" && n == 0
     let cur = std.os.DirCursor.new()
-    let buf = std.bytes.Bytes.new()
-    while next_dir(root, mut cur, mut buf)? is .Some(name) {
-        if progress.stopped.load(.Relaxed) { return Scan {} }
-        dirs.push(move name)
-    }
-    let scan = Scan {}
-    if dirs.len() < 4 {
-        let scratch = Scratch { dirs: [move buf] }
-        for name in dirs { inspect(root, "", name, 0, progress, mut scan, mut scratch) }
-        return scan
-    }
-    // Claim top-level subtrees dynamically. Limit contention on metadata I/O.
-    let next = std.sync.Atomic.new(0u64)
-    let parts = std.tasks.run_workers(std.num.min(dirs.len(), WORKERS)) { _ =>
-        let part = Scan {}
-        let scratch = Scratch {}
-        while !progress.stopped.load(.Relaxed) {
-            let i = next.fetch_add(1, .Relaxed)
-            if i >= dirs.len() { break }
-            inspect(root, "", dirs[i], 0, progress, mut part, mut scratch)
+    while cur.next(dir, mut buf, CHUNK)? is .Some(entry) {
+        if !is_dir(dir, buf, entry)? { continue }
+        let raw = buf.view_range(entry.name_off, entry.name_off + entry.name_len)
+        let name = std.text.from_utf8_lossy(raw)
+        if name == MODULES {
+            // One that is gone again must not hide the rest of this folder.
+            record(dir, job, scan, mut found) catch { e => if e.code != std.os.ENOENT { fail e } }
+        } else if !(ignored(name) || (home && (name.starts_with(".") || name == "Library")) || (system && name == "System")) {
+            found.push(Job { path: join(job.path, raw) })
         }
-        part
     }
-    for part in move parts {
-        scan.found.append_move(move part.found)
-        scan.warnings.append_move(move part.warnings)
+}
+
+priv fn record(dir: std.os.DirFd, job: Job, scan: Scan, mut found: Vec<Job>)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let project = std.bytes.to_str(job.path) catch {
+        std.Malformed { .. } => return scan.found.with { mut f => f.warnings.push(note(scan, job.path, "its name is not UTF-8")) }
     }
-    scan
+    let item = Target { project: move project }
+    let manifest = dir.access_bytes(b"package.json", 0)
+    // A Node.js installation keeps npm itself and global commands here.
+    if !manifest && std.path.join(scan.base, item.project).ends_with("/lib") && dir.access_bytes(b"node_modules/npm", 0) { return }
+    let meta = std.sys.stat_meta(dir.fstatat(MODULES, std.os.AT_SYMLINK_NOFOLLOW)?)
+    let .Some(id) = meta.file_id() else { fail std.os.Errno { code: std.os.EIO } }
+    let path = join(job.path, std.bytes.of_str(MODULES))
+    if id.dev != scan.device { return scan.found.with { mut f => f.volumes.push(note(scan, path, "another volume")) } }
+    if scan.interactive {
+        item.id = .Some(id)
+        item.changed = meta.changed.ns
+        item.stray = !manifest
+    }
+    if scan.sizes { item.pending = 1 }
+    let at = scan.found.with { mut f =>
+        f.items.push(move item)
+        f.items.len() - 1
+    }
+    if scan.sizes { found.push(Job { path: move path, item: .Some(at) }) }
+}
+
+priv fn note(scan: Scan, path: [u8], reason: str) -> str {
+    "${std.path.join(scan.base, std.text.from_utf8_lossy(path))} ($reason)"
+}
+
+priv fn visit(root: std.os.DirFd, job: Job, scan: Scan, mut found: Vec<Job>, mut buf: std.bytes.Bytes)
+    needs { std.os.Libc, walk.DarwinBulkSys }
+{
+    if scan.stopped.load(.Relaxed) { return }
+    let before = found.len()
+    let bytes: u64 = 0
+    let code: i32 = 0
+    try {
+        let dir = open_below(root, job.path, false)?
+        defer dir.close_quiet()
+        if job.item.is_some() {
+            measure(dir, job, scan.device, mut found, mut buf, mut bytes)?
+        } else {
+            let st = dir.borrow().fstat()?
+            if std.sys.stat_dev(st) == scan.device {
+                explore(dir, st, job, scan, mut found, mut buf)?
+            } else {
+                scan.found.with { mut f => f.volumes.push(note(scan, job.path, "another volume")) }
+            }
+        }
+    } catch {
+        e => { code = e.code }
+    }
+    // Another process may remove folders while this one reads them.
+    let failed = code != 0 && code != std.os.ENOENT
+    if job.item.is_none() && !failed { return }
+    let queued = found.len() - before
+    scan.found.with { mut f =>
+        if job.item is .Some(i) {
+            f.items[i].size += bytes
+            f.items[i].pending += queued
+            if !failed { f.items[i].pending -= 1 }
+            if code == std.os.EXDEV { f.items[i].error = "contains another volume" }
+        }
+        if failed { f.warnings.push(note(scan, job.path, std.os.Errno { code }.message())) }
+    }
+}
+
+priv fn discover(root: std.os.DirFd, scan: Scan) needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let queue = Queue.new()
+    defer queue.close()
+    std.tasks.parallel_for(WORKERS) { _ =>
+        queue.enter()
+        let buf = std.bytes.Bytes.zeroed(CHUNK)
+        let found: Vec<Job> = []
+        while queue.next(mut found) is .Some(job) {
+            visit(root, job, scan, mut found, mut buf)
+        }
+    }
 }
 
 priv fn order(mut items: Vec<Target>) {
     items.sort_by { a, b =>
-        let x = a.size ?? 0
-        let y = b.size ?? 0
-        if x == y { std.text.cmp(a.project, b.project) } else { y.cmp(x) }
+        if a.size == b.size { std.text.cmp(a.project, b.project) } else { b.size.cmp(a.size) }
     }
 }

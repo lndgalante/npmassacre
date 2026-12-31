@@ -6,7 +6,7 @@ NPKILL ?= ../npkill/lib/cli.js
 
 build:
 	$(BLOOD) pkg fetch
-	$(BLOOD) --frozen build --release
+	$(BLOOD) --frozen build --release --opt z
 
 test: build
 	$(BLOOD) --frozen check

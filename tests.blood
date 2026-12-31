@@ -7,6 +7,7 @@ test "default command and read-only flags" {
     let fast = cli.parse<Options>(["--no-size", "-d", "dir with spaces", "--dry-run"])?
     assert fast.directory == .Some("dir with spaces") && fast.no_size && fast.list
     assert (try cli.parse<Options>(["--delete-all"])).is_err()
+    assert (try cli.parse<Options>(["-d", "a", "b"])).is_err()
 }
 
 test "display binary sizes without floating point" {
@@ -22,33 +23,120 @@ test "paths occupy one line and cannot send terminal controls" {
     assert display_path("a\nb") == "a\\nb"
     assert display_path("a\nb") != display_path("a\\nb")
     assert display_path("\x1b[H") == "\\x1b[H"
-    assert clip("a/東京", 5) == "…東京"
-    assert clip("é😊", 3) == "é😊"
-    assert clip("abc", 0) == ""
+    assert ui.tokens.fit("a/東京", 5, .Left) == "…東京"
+    assert ui.tokens.fit("é😊", 3, .Left) == "é😊"
+    assert ui.tokens.fit("abc", 0, .Left) == ""
+}
+
+test "unmeasured folders show a lower bound" {
+    let item = Target { project: "a", size: 2048 }
+    assert size_text(item) == "2.0 KiB"
+    item.pending = 1
+    assert size_text(item) == "2.0 KiB+"
+    item.error = "contains another volume"
+    assert size_text(item) == "unknown"
+}
+
+test "split a path into runs of whole names" {
+    let path: Vec<u8> = []
+    for i in 0..400 { path = join(path, std.bytes.of_str("name-$i")) }
+    for limit in [0u64, 10, LONGEST] {
+        let end = hop(path, 0, limit)
+        let joined = join([], path[..end])
+        while end < path.len() {
+            let at = end + 1
+            end = hop(path, at, limit)
+            assert end > at && (end - at <= limit || std.bytes.rfind_byte(path[at..end], '/').is_none())
+            joined = join(joined, path[at..end])
+        }
+        assert joined == path
+    }
+}
+
+// Each job queues more below it, down to a depth. Returns how many were done.
+priv fn worked(workers: u64, children: u64, depth: u64) -> u64 needs { std.tasks.Tasks } {
+    let queue = Queue.new()
+    defer queue.close()
+    let done = std.sync.Atomic.new(0u64)
+    std.tasks.parallel_for(workers) { _ =>
+        queue.enter()
+        let found: Vec<Job> = []
+        while queue.next(mut found) is .Some(job) {
+            let _ = done.fetch_add(1, .Relaxed)
+            if job.path.len() + 1 == depth * 2 { continue }
+            for _ in 0..children { found.push(Job { path: join(job.path, b"d") }) }
+        }
+    }
+    done.load(.Relaxed)
+}
+
+test "workers share one queue until every folder is done" {
+    provide { std.tasks.PoolTasks } {
+        assert worked(WORKERS, 10, 4) == 11111
+        // Small trees end while workers still look for work, or before they start.
+        for _ in 0..300 { assert worked(WORKERS, 3, 2) == 13 }
+        // The system can refuse to start the others.
+        assert worked(1, 3, 2) == 13
+    }
+}
+
+test "a folder that cannot go loses its mark during the scan" {
+    let scan = Scan { base: "/fixture", home: .None, device: 0, sizes: true, interactive: true }
+    defer scan.close()
+    scan.found.with { mut f => f.items.push(Target { project: "a", pending: 1 }) }
+    let items: Vec<Target> = []
+    assert sync(scan, mut items) && items.len() == 1
+    items[0].marked = true
+    scan.found.with { mut f =>
+        f.items[0].size = 4096
+        f.items[0].error = "contains another volume"
+        f.items.push(Target { project: "b" })
+    }
+    assert sync(scan, mut items) && items.len() == 2
+    assert !items[0].marked && items[0].size == 4096
+}
+
+priv fn scanned(root: std.os.DirFd, sizes: bool, interactive: bool) -> Found
+    needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.os.Errno }
+{
+    let device = std.sys.stat_dev(root.borrow().fstat()?)
+    let scan = Scan { base: "/fixture", home: .None, device, sizes, interactive }
+    defer scan.close()
+    discover(root, scan)
+    let found = scan.found.with { mut f => std.mem.replace(mut f, Found {}) }
+    order(mut found.items)
+    found
+}
+
+priv fn opens(root: std.os.DirFd, path: str) -> bool needs { std.os.Libc } {
+    try {
+        open_below(root, std.bytes.of_str(path), true)?.close_quiet()
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
 }
 
 test "scan outermost targets only, sort ties, and never follow links" {
     provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
-        for p in ["b", "a", "c", ".git", ".npm", "example.app", "a/node_modules/dep"] {
+        for p in ["b", "a", "c", ".git", ".npm", "Editor.app/Contents", "a/node_modules/dep"] {
             std.sys.Fs.make_dir_all(temp.join("$p/node_modules")?)?
         }
+        std.sys.write_text(temp.join("Editor.app/Contents/Info.plist")?, "")?
         std.sys.Fs.symlink(temp.path(), temp.join("loop")?)?
         std.sys.Fs.symlink(temp.path(), temp.join("b/node_modules/loop")?)?
         std.sys.Fs.make_dir_all(temp.join("d")?)?
         std.sys.Fs.symlink(temp.join("a/node_modules")?, temp.join("d/node_modules")?)?
         let root = std.os.DirFd.open_dir(temp.path())?
         defer root.close_quiet()
-        let scan = discover(root, Progress {})?
-        assert scan.warnings.is_empty()
-        assert scan.found.len() == 3
-        order(mut scan.found)
-        assert scan.found[0].project == "a"
-        assert scan.found[0].size == .Some(8192)
-        assert scan.found[1].project == "b"
-        assert scan.found[1].size == .Some(0)
-        assert scan.found[2].project == "c"
+        let found = scanned(root, true, false)?
+        assert found.warnings.is_empty()
+        assert found.items.map { item => "${item.project} ${item.size}" } == ["a 8192", "b 0", "c 0"]
+        assert found.items.all { item => item.pending == 0 }
+        for link in ["loop", "loop/a", "b/node_modules/loop/a"] { assert !opens(root, link) }
+        assert opens(root, "a/node_modules/dep")
     }
 }
 
@@ -60,21 +148,41 @@ test "refuse traversal and do not delete a replacement directory" {
         std.sys.Fs.make_dir_all(modules)?
         let root = std.os.DirFd.open_dir(temp.path())?
         defer root.close_quiet()
-        let scan = discover(root, Progress { sizes: false, interactive: true })?
-        assert scan.found.len() == 1
-        assert scan.found[0].size.is_none()
-        assert (try remove_one(root, temp.path(), scan.found[0])).is_err()
-        scan.found[0].marked = true
-        std.sys.Fs.rename(modules, temp.join("old")?)?
-        std.sys.Fs.make_dir_all(modules)?
-        assert (try remove_one(root, temp.path(), scan.found[0])).is_err()
-        assert std.sys.Fs.exists(modules)?
-        for bad in ["..", ".", "/tmp", "../node_modules"] {
-            scan.found[0].project = bad.clone()
-            assert (try remove_one(root, temp.path(), scan.found[0])).is_err()
+        let found = scanned(root, false, true)?
+        assert found.items.len() == 1
+        let item = found.items[0].clone()
+        assert item.stray
+        assert (try remove_one(root, temp.path(), item)).is_err()
+        item.marked = true
+        // Both lead back to the folder that was found, so only the check of names can refuse them.
+        std.sys.Fs.make_dir_all(temp.join("old")?)?
+        for bad in [".", "old/.."] {
+            let other = item.clone()
+            other.project = bad.clone()
+            assert (try remove_one(root, temp.path(), other)).is_err()
         }
-        assert std.sys.Fs.exists(temp.join("old")?)?
+        // A folder that moved away was not removed.
+        assert remove_folder(root, b"moved", item.id.get()?.dev) == std.os.ENOENT
+        std.sys.Fs.rename(modules, temp.join("old/node_modules")?)?
+        std.sys.Fs.make_dir_all(modules)?
+        assert (try remove_one(root, temp.path(), item)).is_err()
+        assert std.sys.Fs.exists(modules)? && std.sys.Fs.exists(temp.join("old/node_modules")?)?
     }
+}
+
+// The size below a folder, without any threads.
+priv fn walked(root: std.os.DirFd, each: bool) -> u64 needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno } {
+    let bytes: u64 = 0
+    let device = std.sys.stat_dev(root.borrow().fstat()?)
+    let jobs: Vec<Job> = [Job {}]
+    let buf = std.bytes.Bytes.zeroed(CHUNK)
+    while (try jobs.pop()).ok() is .Some(job) {
+        let dir = open_below(root, job.path, false)?
+        defer dir.close_quiet()
+        if each { measure_each(dir, job, device, mut jobs, mut buf, mut bytes)? }
+        else { measure(dir, job, device, mut jobs, mut buf, mut bytes)? }
+    }
+    bytes
 }
 
 test "batch and portable size walks agree on wide trees with symlinks" {
@@ -82,23 +190,18 @@ test "batch and portable size walks agree on wide trees with symlinks" {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         for i in 0..128 {
-            std.sys.Fs.make_dir_all(temp.join("dep-$i/lib")?)?
-            std.sys.write_text(temp.join("dep-$i/lib/index.js")?, "export default $i")?
+            std.sys.Fs.make_dir_all(temp.join("node_modules/dep-$i/lib")?)?
+            std.sys.write_text(temp.join("node_modules/dep-$i/lib/index.js")?, "export default $i")?
         }
-        std.sys.Fs.symlink(temp.path(), temp.join("link")?)?
-        let a = std.os.DirFd.open_dir(temp.path())?
-        defer a.close_quiet()
-        let b = std.os.DirFd.open_dir(temp.path())?
-        defer b.close_quiet()
-        let c = std.os.DirFd.open_dir(temp.path())?
-        defer c.close_quiet()
-        let buffers: Vec<std.bytes.Bytes> = []
-        let progress = Progress {}
-        let baseline = usage(a, 0, progress, mut buffers)?
-        assert baseline >= 256 * 4096
-        let scratch: Vec<std.bytes.Bytes> = []
-        assert measure(b, progress, mut scratch)? == baseline
-        assert parallel_usage(c, progress, true, mut scratch)? == baseline
+        std.sys.Fs.symlink(temp.path(), temp.join("node_modules/link")?)?
+        let root = std.os.DirFd.open_dir(temp.path())?
+        defer root.close_quiet()
+        let modules = std.os.DirFd.open_dir(temp.join(MODULES)?)?
+        defer modules.close_quiet()
+        let size = walked(modules, true)?
+        assert size >= 256 * 4096
+        assert walked(modules, false)? == size
+        assert scanned(root, true, false)?.items[0].size == size
     }
 }
 
@@ -110,10 +213,9 @@ test "non-interactive targets cannot authorize removal" {
         std.sys.Fs.make_dir_all(modules)?
         let root = std.os.DirFd.open_dir(temp.path())?
         defer root.close_quiet()
-        let scan = discover(root, Progress {})?
-        assert scan.found.len() == 1
-        scan.found[0].marked = true
-        assert (try remove_one(root, temp.path(), scan.found[0])).is_err()
+        let item = scanned(root, true, false)?.items[0].clone()
+        item.marked = true
+        assert (try remove_one(root, temp.path(), item)).is_err()
         assert std.sys.Fs.exists(modules)?
     }
 }
