@@ -59,7 +59,7 @@
           <a class="btn" href="npmassacre.dmg" download>Download for Mac</a>
           <a class="btn btn-line" id="play" href="media/trailer.mp4"><svg class="icon icon-fill" aria-hidden="true"><use href="#i-play"/></svg>Watch the trailer</a>
         </div>
-        <p class="needs">macOS 15 or later, Apple silicon.</p>
+        <p class="needs">macOS 15 or later, Apple silicon. <a href="#install">How to open it</a></p>
       </div>
 
       <figure class="hang">
@@ -111,8 +111,16 @@
     <div class="container install" id="install">
       <h2 class="h-small">Drag it to Applications.</h2>
       <div class="install-say">
-        <p>macOS blocks the first launch, because Apple hasn’t notarized this app yet. Try to open it once, then click Open Anyway in System Settings, under Privacy &amp; Security.</p>
-        <p><a href="https://github.com/lndgalante/npmassacre#macos-menu-bar">Build it from source instead</a></p>
+        <p>Apple certification is coming soon. Until then, macOS blocks the first launch. Do this once:</p>
+        <ol class="steps">
+          <li>Open npmassacre. Click <button class="peek" type="button" aria-expanded="false" aria-controls="shot-blocked">Done</button>, not Move to Trash.</li>
+          <li>In <strong>System Settings</strong>, open <button class="peek" type="button" aria-expanded="false" aria-controls="shot-privacy">Privacy &amp; Security</button> and scroll down.</li>
+          <li>Click <strong>Open Anyway</strong>, then <button class="peek" type="button" aria-expanded="false" aria-controls="shot-confirm">Open Anyway</button> again.</li>
+        </ol>
+        <p><a href="https://github.com/lndgalante/npmassacre#macos-menu-bar">Build from source</a></p>
+        <img class="shot shot-small" id="shot-blocked" src="media/blocked.webp" width="522" height="570" fetchpriority="low" alt="macOS warns: “npmassacre” Not Opened. The buttons are Move to Trash and Done." hidden>
+        <img class="shot" id="shot-privacy" src="media/privacy.webp" width="1200" height="1038" fetchpriority="low" alt="Privacy &amp; Security in System Settings. Under Security, “npmassacre” was blocked to protect your Mac, with an Open Anyway button." hidden>
+        <img class="shot shot-small" id="shot-confirm" src="media/confirm.webp" width="522" height="702" fetchpriority="low" alt="macOS asks: Open “npmassacre”? The buttons are Move to Trash, Open Anyway and Done." hidden>
       </div>
     </div>
   </section>
