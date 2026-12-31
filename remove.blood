@@ -19,6 +19,8 @@ priv fn blame(mut cleared: Cleared, path: [u8], code: i32) {
     cleared.failed = if path.is_empty() { reason } else { "${std.text.from_utf8_lossy(path)}: $reason" }
 }
 
+priv fn not_empty(code: i32) -> bool { code == std.os.ENOTEMPTY || code == std.os.EEXIST }
+
 // Empties one folder and queues its subfolders. Every name is resolved from an
 // open descriptor without following links. A link is removed as a link, and one
 // that replaced a queued folder is left alone.
@@ -30,7 +32,7 @@ priv fn empty(root: std.os.DirFd, job: Job, device: u64, cleared: std.sync.Mutex
     try {
         let dir = open_below(root, job.path, true)?
         defer dir.close_quiet()
-        if std.sys.stat_dev(dir.borrow().fstat()?) != device { fail std.os.Errno { code: std.os.EXDEV } }
+        if !on_volume(dir, device, !job.path.is_empty())?.0 { fail std.os.Errno { code: std.os.EXDEV } }
         let cur = std.os.DirCursor.new()
         while cur.next(dir, mut buf, CHUNK)? is .Some(entry) {
             let name = buf.view_range(entry.name_off, entry.name_off + entry.name_len)
@@ -38,7 +40,7 @@ priv fn empty(root: std.os.DirFd, job: Job, device: u64, cleared: std.sync.Mutex
             // point can lead to other files on the same volume.
             let flags = if is_dir(dir, buf, entry)? { std.os.AT_REMOVEDIR } else { 0 }
             dir.unlink_at_in(buf, entry.name_off, entry.name_len, flags) catch {
-                std.os.Errno { code } => if flags != 0 && code == std.os.ENOTEMPTY {
+                std.os.Errno { code } => if flags != 0 && not_empty(code) {
                     found.push(Job { path: join(job.path, name) })
                 } else {
                     cleared.with { mut c => blame(mut c, join(job.path, name), code) }
@@ -62,12 +64,16 @@ priv fn empty(root: std.os.DirFd, job: Job, device: u64, cleared: std.sync.Mutex
 // Returns an error code, or 0 once the folder is gone. A volume can appear on a
 // parent at any time, so check that one again.
 priv fn remove_folder(root: std.os.DirFd, path: [u8], device: u64) -> i32 needs { std.os.Libc } {
-    let at = std.bytes.rfind_byte(path, '/') ?? 0
     try {
-        let parent = open_below(root, path[..at], true)?
-        defer parent.close_quiet()
-        if std.sys.stat_dev(parent.borrow().fstat()?) != device { fail std.os.Errno { code: std.os.EXDEV } }
-        parent.unlink_at_bytes(path[(if at == 0 { 0 } else { at + 1 })..], std.os.AT_REMOVEDIR)?
+        if std.bytes.rfind_byte(path, '/') is .Some(at) {
+            let parent = open_below(root, path[..at], true)?
+            defer parent.close_quiet()
+            if !on_volume(parent, device, true)?.0 { fail std.os.Errno { code: std.os.EXDEV } }
+            parent.unlink_at_bytes(path[at + 1..], std.os.AT_REMOVEDIR)?
+        } else {
+            if !on_volume(root, device, false)?.0 { fail std.os.Errno { code: std.os.EXDEV } }
+            root.unlink_at_bytes(path, std.os.AT_REMOVEDIR)?
+        }
         0
     } catch {
         std.os.Errno { code } => code
@@ -82,7 +88,7 @@ priv fn clear(root: std.os.DirFd, device: u64) -> Cleared needs { std.os.Libc, s
     defer queue.close()
     std.tasks.parallel_for(WORKERS) { _ =>
         queue.enter()
-        let buf = std.bytes.Bytes.zeroed(CHUNK)
+        let buf = std.bytes.Bytes.new()
         let found: Vec<Job> = []
         while queue.next(mut found) is .Some(job) {
             empty(root, job, device, state, mut found, mut buf)
@@ -120,10 +126,11 @@ priv fn remove_one(root: std.os.DirFd, base: str, item: Target) -> str
     // The system checks locks, permissions and mounts before it finds that the
     // folder is not empty. Any other answer means that the folder itself could
     // never go, so leave its contents alone.
-    let name = std.bytes.of_str(MODULES)
-    let code = remove_folder(parent, name, id.dev)
+    if !on_volume(parent, id.dev, !item.project.is_empty())?.0 { fail std.os.Errno { code: std.os.EXDEV } }
+    let code = try { parent.unlink_at(MODULES, std.os.AT_REMOVEDIR)?; 0 } catch { e => e.code }
     if code == 0 { return "" }
-    if code != std.os.ENOTEMPTY { fail std.os.Errno { code } }
+    if code == std.os.ENOENT { fail std.os.Errno { code: std.os.EAGAIN } }
+    if !not_empty(code) { fail std.os.Errno { code } }
     // The same goes for a folder that is locked against changes.
     if !dir.access_bytes(b".", W_OK) { fail std.os.Errno { code: std.os.EACCES } }
     // Some filesystems skip names while others vanish, so look again when a
@@ -132,15 +139,18 @@ priv fn remove_one(root: std.os.DirFd, base: str, item: Target) -> str
     for _ in 0..PASSES {
         cleared = clear(dir, id.dev)
         if cleared.code == 0 {
+            if !on_volume(parent, id.dev, !item.project.is_empty())?.0 { return std.os.Errno { code: std.os.EXDEV }.message() }
             // The change time now reflects our own work. Check identity once more
             // before removing the name from the project.
             let st = parent.fstatat(MODULES, std.os.AT_SYMLINK_NOFOLLOW) catch {
-                e => return if e.code == std.os.ENOENT { "" } else { e.message() }
+                e => return if e.code == std.os.ENOENT { "it moved during removal" } else { e.message() }
             }
             if std.sys.stat_meta(st).file_id() != item.id { return "it moved during removal" }
-            blame(mut cleared, [], remove_folder(parent, name, id.dev))
+            parent.unlink_at(MODULES, std.os.AT_REMOVEDIR) catch {
+                e => if e.code == std.os.ENOENT { return "it moved during removal" } else { blame(mut cleared, [], e.code) }
+            }
         }
-        if cleared.code != std.os.ENOTEMPTY { break }
+        if !not_empty(cleared.code) { break }
     }
     cleared.failed
 }
@@ -151,11 +161,12 @@ priv fn confirm(root: std.os.DirFd, base: str, items: Vec<Target>, sizes: bool) 
     let list = ""
     let count: u64 = 0
     let total: u64 = 0
-    let exact = items.all { item => !item.marked || item.pending == 0 }
+    let exact = true
     for item in items {
         if !item.marked { continue }
         count += 1
         total += item.size
+        exact = exact && item.pending == 0
         list.push(row(item, base, sizes))
     }
     std.sys.Stdio.write_out(list)?
@@ -174,6 +185,7 @@ priv fn confirm(root: std.os.DirFd, base: str, items: Vec<Target>, sizes: bool) 
 
     let removed: u64 = 0
     let bytes: u64 = 0
+    let removed_exact = true
     for item in items {
         if !item.marked { continue }
         let path = display_path(target_path(item, base))
@@ -184,6 +196,7 @@ priv fn confirm(root: std.os.DirFd, base: str, items: Vec<Target>, sizes: bool) 
             if left.is_empty() {
                 removed += 1
                 bytes += item.size
+                removed_exact = removed_exact && item.pending == 0
                 "done"
             } else {
                 "not fully removed ($left)"
@@ -197,7 +210,7 @@ priv fn confirm(root: std.os.DirFd, base: str, items: Vec<Target>, sizes: bool) 
         }
         std.sys.Stdio.write_out("${display_path(state)}\n")?
     }
-    let saved = if sizes { " · ${at_least(bytes, exact)} estimated" } else { "" }
+    let saved = if sizes { " · ${at_least(bytes, removed_exact)} estimated" } else { "" }
     std.sys.Stdio.write_out("Removed $removed of $count$saved\n")?
     removed == count
 }

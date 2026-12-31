@@ -12,7 +12,9 @@ priv const CHUNK: u64 = 32768
 priv const LONGEST: u64 = 1023
 priv const DT_UNKNOWN: u8 = 0
 priv const DT_DIR: u8 = 4
+priv const DT_REG: u8 = 8
 priv const O_NOFOLLOW_ANY: i32 = 0x2000_0000
+priv const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000
 
 // A folder to read. Its path starts below the root of the walk, so a queued
 // job holds no descriptor and nesting has no limit.
@@ -34,9 +36,9 @@ pub linear struct Queue {
     waiting: std.sync.Atomic<u64>
 }
 
-pub fn Queue.new() -> Queue {
+pub fn Queue.new(move seed: Vec<Job> = [Job {}]) -> Queue {
     Queue {
-        jobs: std.sync.Mutex.new([Job {}])
+        jobs: std.sync.Mutex.new(move seed)
         ready: std.sync.Semaphore.new(0)
         workers: std.sync.Atomic.new(0u64)
         waiting: std.sync.Atomic.new(0u64)
@@ -140,7 +142,7 @@ priv fn open_below(root: std.os.DirFd, path: [u8], strict: bool) -> std.os.DirFd
 {
     if path.is_empty() { return root.open_dir_at_nofollow(".")? }
     let macos = std.os.target() is .MacOs
-    let flags = std.os.O_RDONLY | std.os.o_directory() | (if macos { O_NOFOLLOW_ANY } else { std.os.o_nofollow() })
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_directory() | (if macos { O_NOFOLLOW_ANY } else { std.os.o_nofollow() })
     let limit = if macos || !strict { LONGEST } else { 0 }
     let end = hop(path, 0, limit)
     let dir = std.os.DirFd.from_raw(std.os.into_raw(root.open_at_bytes(path[..end], flags, 0)?))
@@ -175,6 +177,39 @@ priv fn is_dir(dir: std.os.DirFd, buf: std.bytes.Bytes, entry: std.os.RawDirent)
     std.sys.stat_meta(st).kind == .Dir
 }
 
+priv fn is_mount_root(stx: std.os.StatxBuf) -> bool {
+    (stx.attributes_mask & STATX_ATTR_MOUNT_ROOT) != 0 && (stx.attributes & STATX_ATTR_MOUNT_ROOT) != 0
+}
+
+priv fn statx_entry(dir: std.os.DirFd, buf: std.bytes.Bytes, at: u64, len: u64, mask: u32, mut stx: std.os.StatxBuf) -> bool
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    if !(std.os.target() is .Linux) { return false }
+    dir.statx_in(buf, at, len, std.os.AT_SYMLINK_NOFOLLOW | std.os.AT_STATX_DONT_SYNC, mask, mut stx) catch {
+        e => if e.code == std.os.ENOSYS { return false } else { fail e }
+    }
+    true
+}
+
+@inline
+priv fn on_volume(dir: std.os.DirFd, device: u64, nested: bool) -> (bool, Option<std.sys.FileId>)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    if std.os.target() is .Linux {
+        let stx = std.os.zero_statx()
+        if (try { dir.statx_self(std.os.STATX_TYPE | std.os.STATX_INO, mut stx)?; true }
+            catch { e => if e.code == std.os.ENOSYS { false } else { fail e } })
+        {
+            let id: Option<std.sys.FileId> = if stx.ino == 0 { .None } else { .Some(std.sys.FileId { dev: stx.dev(), low: stx.ino }) }
+            return (stx.dev() == device && (!nested || !is_mount_root(stx)), id)
+        }
+    }
+    let st = dir.borrow().fstat()?
+    let dev = std.sys.stat_dev(st)
+    let ino = std.sys.stat_ino(st)
+    (dev == device, if ino == 0 { .None } else { .Some(std.sys.FileId { dev, low: ino }) })
+}
+
 // Tool state, caches and version control never hold projects.
 priv fn ignored(name: str) -> bool {
     match name {
@@ -187,13 +222,14 @@ priv fn ignored(name: str) -> bool {
     }
 }
 
-priv fn explore(dir: std.os.DirFd, st: std.sys.CStat, job: Job, scan: Scan, mut found: Vec<Job>, mut buf: std.bytes.Bytes)
+priv fn explore(dir: std.os.DirFd, dir_id: Option<std.sys.FileId>, job: Job, scan: Scan, mut found: Vec<Job>, mut buf: std.bytes.Bytes)
     needs { std.os.Libc } fails { std.os.Errno }
 {
     // An application bundle ships the dependencies that it needs to run.
     let n = job.path.len()
-    if n > 4 && std.bytes.eq_ignore_ascii_case(job.path, n - 4, n, ".app") && dir.access_bytes(b"Contents/Info.plist", 0) { return }
-    let home = scan.home.is_some() && std.sys.stat_meta(st).file_id() == scan.home
+    if n > 4 && job.path[n - 5] != '/' && std.bytes.eq_ignore_ascii_case(job.path, n - 4, n, ".app")
+        && dir.access_bytes(b"Contents/Info.plist", 0) { return }
+    let home = scan.home.is_some() && dir_id == scan.home
     // Firmlinks show the data volume a second time below /System.
     let system = scan.base == "/" && n == 0
     let cur = std.os.DirCursor.new()
@@ -203,27 +239,35 @@ priv fn explore(dir: std.os.DirFd, st: std.sys.CStat, job: Job, scan: Scan, mut 
         let name = std.text.from_utf8_lossy(raw)
         if name == MODULES {
             // One that is gone again must not hide the rest of this folder.
-            record(dir, job, scan, mut found) catch { e => if e.code != std.os.ENOENT { fail e } }
+            record(dir, buf, entry, job, scan, mut found) catch { e => if e.code != std.os.ENOENT { fail e } }
         } else if !(ignored(name) || (home && (name.starts_with(".") || name == "Library")) || (system && name == "System")) {
             found.push(Job { path: join(job.path, raw) })
         }
     }
 }
 
-priv fn record(dir: std.os.DirFd, job: Job, scan: Scan, mut found: Vec<Job>)
+priv fn record(dir: std.os.DirFd, buf: std.bytes.Bytes, entry: std.os.RawDirent, job: Job, scan: Scan, mut found: Vec<Job>)
     needs { std.os.Libc } fails { std.os.Errno }
 {
     let project = std.bytes.to_str(job.path) catch {
         std.Malformed { .. } => return scan.found.with { mut f => f.warnings.push(note(scan, job.path, "its name is not UTF-8")) }
     }
     let item = Target { project: move project }
-    let manifest = dir.access_bytes(b"package.json", 0)
+    let lib = std.path.join(scan.base, item.project).ends_with("/lib")
+    let manifest = (scan.interactive || lib) && dir.access_bytes(b"package.json", 0)
     // A Node.js installation keeps npm itself and global commands here.
-    if !manifest && std.path.join(scan.base, item.project).ends_with("/lib") && dir.access_bytes(b"node_modules/npm", 0) { return }
+    if !manifest && lib && dir.access_bytes(b"node_modules/npm", 0) { return }
     let meta = std.sys.stat_meta(dir.fstatat(MODULES, std.os.AT_SYMLINK_NOFOLLOW)?)
+    if meta.kind != .Dir { return }
     let .Some(id) = meta.file_id() else { fail std.os.Errno { code: std.os.EIO } }
     let path = join(job.path, std.bytes.of_str(MODULES))
-    if id.dev != scan.device { return scan.found.with { mut f => f.volumes.push(note(scan, path, "another volume")) } }
+    let mounted = (std.os.target() is .Linux) && {
+        let stx = std.os.zero_statx()
+        statx_entry(dir, buf, entry.name_off, entry.name_len, std.os.STATX_TYPE, mut stx)? && is_mount_root(stx)
+    }
+    if id.dev != scan.device || mounted {
+        return scan.found.with { mut f => f.volumes.push(note(scan, path, "another volume")) }
+    }
     if scan.interactive {
         item.id = .Some(id)
         item.changed = meta.changed.ns
@@ -254,9 +298,9 @@ priv fn visit(root: std.os.DirFd, job: Job, scan: Scan, mut found: Vec<Job>, mut
         if job.item.is_some() {
             measure(dir, job, scan.device, mut found, mut buf, mut bytes)?
         } else {
-            let st = dir.borrow().fstat()?
-            if std.sys.stat_dev(st) == scan.device {
-                explore(dir, st, job, scan, mut found, mut buf)?
+            let (same, dir_id) = on_volume(dir, scan.device, !job.path.is_empty())?
+            if same {
+                explore(dir, dir_id, job, scan, mut found, mut buf)?
             } else {
                 scan.found.with { mut f => f.volumes.push(note(scan, job.path, "another volume")) }
             }
@@ -280,11 +324,17 @@ priv fn visit(root: std.os.DirFd, job: Job, scan: Scan, mut found: Vec<Job>, mut
 }
 
 priv fn discover(root: std.os.DirFd, scan: Scan) needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
-    let queue = Queue.new()
+    let seed: Vec<Job> = [Job {}]
+    let first = std.bytes.Bytes.new()
+    while seed.len() == 1 {
+        if (try seed.pop()).ok() is .Some(job) { visit(root, job, scan, mut seed, mut first) }
+    }
+    if seed.is_empty() { return }
+    let queue = Queue.new(move seed)
     defer queue.close()
     std.tasks.parallel_for(WORKERS) { _ =>
         queue.enter()
-        let buf = std.bytes.Bytes.zeroed(CHUNK)
+        let buf = std.bytes.Bytes.new()
         let found: Vec<Job> = []
         while queue.next(mut found) is .Some(job) {
             visit(root, job, scan, mut found, mut buf)

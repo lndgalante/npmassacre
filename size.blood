@@ -13,8 +13,8 @@ priv fn measure(dir: std.os.DirFd, job: Job, device: u64, mut found: Vec<Job>, m
     while count > 0 {
         let at: u64 = 0
         for _ in 0..count.to_u64() {
-            match walk.bulk_decode_rec(buf, at, 0) {
-                .Entry { rec_end, noff, raw_len, entry_err, has_objtype, objtype, mnt_status, ret_file, dsize, .. } => {
+            match walk.bulk_decode_rec(buf, at, device) {
+                .Entry { rec_end, noff, raw_len, entry_err, has_objtype, objtype, dev, mnt_status, ret_file, dsize, .. } => {
                     at = rec_end
                     let kind = walk.darwin_objtype_kind(objtype)
                     let sized = (ret_file & walk.DARWIN_ATTR_FILE_ALLOCSIZE) != 0
@@ -24,8 +24,8 @@ priv fn measure(dir: std.os.DirFd, job: Job, device: u64, mut found: Vec<Job>, m
                     } else if kind == .File {
                         bytes += dsize
                     } else if kind == .Dir {
-                        // The first bit marks a mount point.
-                        if (mnt_status & 1) != 0 { fail std.os.Errno { code: std.os.EXDEV } }
+                        // The low bits mark mount points and automount triggers.
+                        if (mnt_status & 3) != 0 || dev != device { fail std.os.Errno { code: std.os.EXDEV } }
                         bytes += 4096
                         found.push(Job { path: join(job.path, buf.view_range(noff, noff + raw_len)), item: job.item })
                     }
@@ -43,6 +43,7 @@ priv fn measure_each(dir: std.os.DirFd, job: Job, device: u64, mut found: Vec<Jo
 {
     let cur = std.os.DirCursor.new()
     while cur.next(dir, mut buf, CHUNK)? is .Some(entry) {
+        if entry.dtype != DT_UNKNOWN && entry.dtype != DT_DIR && entry.dtype != DT_REG { continue }
         measure_one(dir, job, device, mut found, buf, entry.name_off, entry.name_len, mut bytes)?
     }
 }
@@ -50,18 +51,34 @@ priv fn measure_each(dir: std.os.DirFd, job: Job, device: u64, mut found: Vec<Jo
 priv fn measure_one(
     dir: std.os.DirFd, job: Job, device: u64, mut found: Vec<Job>, buf: std.bytes.Bytes, at: u64, len: u64, mut bytes: u64
 ) needs { std.os.Libc } fails { std.os.Errno } {
-    let st = std.sys.zero_stat()
-    dir.fstatat_in(buf, at, len, mut st, std.os.AT_SYMLINK_NOFOLLOW) catch {
-        std.os.Errno { code } if code == std.os.ENOENT => return
-        _ => ?
-    }
-    match std.sys.stat_meta(st).kind {
-        .Dir => {
-            if std.sys.stat_dev(st) != device { fail std.os.Errno { code: std.os.EXDEV } }
-            bytes += 4096
-            found.push(Job { path: join(job.path, buf.view_range(at, at + len)), item: job.item })
+    let (kind, dev, blocks) = if std.os.target() is .Linux {
+        let stx = std.os.zero_statx()
+        if (statx_entry(dir, buf, at, len, std.os.STATX_TYPE | std.os.STATX_BLOCKS, mut stx) catch {
+            e => if e.code == std.os.ENOENT { return } else { fail e }
+        }) {
+            let ft = stx.mode & 0xF000
+            let k: std.sys.FileKind = if ft == 0x4000 { .Dir } else if ft == 0x8000 { .File } else { .Other }
+            if k == .Dir && is_mount_root(stx) { fail std.os.Errno { code: std.os.EXDEV } }
+            (k, stx.dev(), stx.blocks)
+        } else {
+            let st = std.sys.zero_stat()
+            dir.fstatat_in(buf, at, len, mut st, std.os.AT_SYMLINK_NOFOLLOW) catch {
+                e => if e.code == std.os.ENOENT { return } else { fail e }
+            }
+            (std.sys.stat_meta(st).kind, std.sys.stat_dev(st), std.num.max(std.sys.stat_blocks(st), 0).to_u64())
         }
-        .File => bytes += std.num.max(std.sys.stat_blocks(st), 0).to_u64() * 512
-        _ => {}
+    } else {
+        let st = std.sys.zero_stat()
+        dir.fstatat_in(buf, at, len, mut st, std.os.AT_SYMLINK_NOFOLLOW) catch {
+            e => if e.code == std.os.ENOENT { return } else { fail e }
+        }
+        (std.sys.stat_meta(st).kind, std.sys.stat_dev(st), std.num.max(std.sys.stat_blocks(st), 0).to_u64())
+    }
+    if kind == .Dir {
+        if dev != device { fail std.os.Errno { code: std.os.EXDEV } }
+        bytes += 4096
+        found.push(Job { path: join(job.path, buf.view_range(at, at + len)), item: job.item })
+    } else if kind == .File {
+        bytes += blocks * 512
     }
 }

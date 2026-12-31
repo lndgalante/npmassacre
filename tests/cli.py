@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import resource
 import select
 import signal
@@ -27,9 +28,10 @@ class Picker:
         test.addCleanup(os.close, self.slave)
         self.resize(80, 24)
         self.mode = termios.tcgetattr(self.slave)
+        env = {**os.environ, "TERM": "xterm-256color", "NO_COLOR": "1", **options.pop("env", {})}
         self.proc = subprocess.Popen(
             [BIN, *args], stdin=self.slave, stdout=self.slave, stderr=self.slave,
-            env={**os.environ, "TERM": "xterm-256color", "NO_COLOR": "1"}, **options,
+            env=env, **options,
         )
         test.addCleanup(self.close)
         self.buffer = b""
@@ -459,12 +461,24 @@ class CLI(unittest.TestCase):
         modules, work = self.make("app"), self.root / "work"
         (modules / "linked").mkdir()
         (work / "sub").mkdir(parents=True)
-        (work / "sub/file").touch()
+        (work / "sub/file").write_bytes(b"x" * 8192)
+        outer = self.root / "bind_outer"
+        outer.mkdir()
+        whole = self.root / "whole/node_modules"
+        whole.mkdir(parents=True)
         subprocess.run(["mount", "--bind", work, modules / "linked"], check=True)
+        subprocess.run(["mount", "--bind", work, outer], check=True)
+        subprocess.run(["mount", "--bind", work, whole], check=True)
         try:
-            self.assertIn(b"not fully removed (linked: ", self.remove_all("Removed 0 of 1", 1))
+            self.assertEqual(self.found(code=1), {"app": None})
+            for skipped in ["bind_outer (another volume)", "whole/node_modules (another volume)"]:
+                self.assertIn(skipped.encode(), self.errors)
+            self.assertIn(b"contains another volume", self.pick().screen)
+            self.assertIn(b"not fully removed (linked: ", self.remove_all("Removed 0 of 1", 1, "--no-size"))
             self.assertTrue((work / "sub/file").exists())
         finally:
+            subprocess.run(["umount", whole], check=True)
+            subprocess.run(["umount", outer], check=True)
             subprocess.run(["umount", modules / "linked"], check=True)
 
     def test_quitting_early_claims_nothing(self):
@@ -578,6 +592,120 @@ class CLI(unittest.TestCase):
         self.assertGreater(len(os.listdir(modules)), 200)
         self.remove_all("Removed 1 of 1")
         self.assertFalse(modules.exists())
+
+    def test_renamed_away_during_removal(self):
+        for replace in [False, True]:
+            with self.subTest(replace=replace):
+                base = self.root / ("replace" if replace else "move")
+                modules = self.make(base.name + "/app")
+                for i in range(120):
+                    d = modules / f"dep-{i:03d}"
+                    d.mkdir()
+                    for j in range(40):
+                        (d / f"f{j}.js").write_bytes(b"x")
+                saved = modules.parent / "saved"
+                picker = self.pick("--no-size", root=base)
+                picker.press(b"a", "1 selected")
+                picker.press(b"\r", "[y/N]")
+                done = threading.Event()
+                moved = threading.Event()
+
+                def mover():
+                    while not done.is_set():
+                        try:
+                            if len(os.listdir(modules)) < 120:
+                                modules.rename(saved)
+                                if replace:
+                                    modules.mkdir()
+                                    (modules / "keep").touch()
+                                moved.set()
+                                return
+                        except FileNotFoundError:
+                            return
+                        time.sleep(0.001)
+
+                thread = threading.Thread(target=mover)
+                thread.start()
+                try:
+                    output = picker.press(b"y\n", "Removed ")
+                    picker.finish(self, 1 if moved.is_set() else 0)
+                finally:
+                    done.set()
+                    thread.join()
+                self.assertTrue(moved.is_set(), "test did not win the rename race during removal")
+                self.assertIn(b"it moved during removal", output)
+                self.assertTrue(saved.exists())
+                if replace:
+                    self.assertTrue((modules / "keep").exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "root can bypass permission checks")
+    def test_removed_estimate_marks_only_unmeasured_removals(self):
+        good = self.make("a")
+        (good / "f.js").write_bytes(b"x" * 4096)
+        bad = self.make("b")
+        (bad / "locked").mkdir()
+        (bad / "locked").chmod(0)
+        try:
+            picker = self.pick()
+            picker.press(b"a", "2 selected")
+            picker.press(b"\r", "[y/N]")
+            bad.parent.chmod(0o500)
+            try:
+                output = picker.press(b"y\n", "estimated")
+                picker.finish(self, 1)
+            finally:
+                bad.parent.chmod(0o700)
+            self.assertIn(b"Removed 1 of 2", output)
+            self.assertIn(b"4.0 KiB estimated", output + b"estimated")
+            self.assertNotIn(b"4.0 KiB+", output)
+        finally:
+            (bad / "locked").chmod(0o700)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can bypass permission checks")
+    def test_header_fits_at_40_columns(self):
+        for i in range(12):
+            nm = self.make(f"app-{i}")
+            (nm / "big.bin").write_bytes(b"x" * 65536)
+        locked = self.root / "locked"
+        locked.mkdir()
+        locked.chmod(0)
+        try:
+            picker = Picker(self, self.root)
+            picker.resize(40, 12)
+            screen = picker.expect("enter review")
+            plain = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", screen).decode(errors="replace")
+            for line in plain.split("\r\n"):
+                self.assertLessEqual(len(line), 40, f"line overflowed 40 cols: {line!r}")
+            picker.press(b"q", "\x1b[?1049l")
+            picker.finish(self)
+        finally:
+            locked.chmod(0o700)
+
+    def test_key_pause_after_slow_scan(self):
+        for a in range(30):
+            for b in range(100):
+                (self.root / f"src-{a:02d}/m-{b:03d}").mkdir(parents=True)
+        for i, n in enumerate([1, 40]):
+            nm = self.make(f"app-{i}")
+            for j in range(n):
+                (nm / f"f{j}.js").write_bytes(b"x" * 4096)
+        picker = Picker(self, self.root, env={"BLOOD_THREADS": "1"})
+        picker.expect("scanning")
+        # Pause the process mid-scan so elapsed scan time exceeds the 150 ms threshold.
+        os.kill(picker.proc.pid, signal.SIGSTOP)
+        time.sleep(0.18)
+        os.kill(picker.proc.pid, signal.SIGCONT)
+        picker.expect("enter review")
+        os.write(picker.master, b" ")
+        time.sleep(0.08)
+        early = b""
+        while select.select([picker.master], [], [], 0.02)[0]:
+            early += os.read(picker.master, 65536)
+        self.assertNotIn(b"1 selected", early)
+        time.sleep(0.22)
+        picker.press(b" ", "1 selected")
+        picker.press(b"q", "\x1b[?1049l")
+        picker.finish(self)
 
 
 if __name__ == "__main__":

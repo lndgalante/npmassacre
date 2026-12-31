@@ -14,6 +14,7 @@ test "display binary sizes without floating point" {
     assert human(0) == "0 B"
     assert human(1023) == "1023 B"
     assert human(1024) == "1.0 KiB"
+    assert human(1048575) == "1.0 MiB"
     assert human(1572864) == "1.5 MiB"
     assert human(1073741824) == "1.0 GiB"
     assert human(std.u64.MAX) == "16.0 EiB"
@@ -85,14 +86,17 @@ test "a folder that cannot go loses its mark during the scan" {
     defer scan.close()
     scan.found.with { mut f => f.items.push(Target { project: "a", pending: 1 }) }
     let items: Vec<Target> = []
-    assert sync(scan, mut items) && items.len() == 1
+    let skipped: u64 = 0
+    assert sync(scan, mut items, mut skipped) && items.len() == 1 && skipped == 0
+    assert !sync(scan, mut items, mut skipped)
     items[0].marked = true
     scan.found.with { mut f =>
         f.items[0].size = 4096
         f.items[0].error = "contains another volume"
         f.items.push(Target { project: "b" })
+        f.warnings.push("locked")
     }
-    assert sync(scan, mut items) && items.len() == 2
+    assert sync(scan, mut items, mut skipped) && items.len() == 2 && skipped == 1
     assert !items[0].marked && items[0].size == 4096
 }
 
@@ -121,10 +125,11 @@ test "scan outermost targets only, sort ties, and never follow links" {
     provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
-        for p in ["b", "a", "c", ".git", ".npm", "Editor.app/Contents", "a/node_modules/dep"] {
+        for p in ["b", "a", "c", ".git", ".npm", "Editor.app/Contents", "c/.app/Contents", "a/node_modules/dep"] {
             std.sys.Fs.make_dir_all(temp.join("$p/node_modules")?)?
         }
         std.sys.write_text(temp.join("Editor.app/Contents/Info.plist")?, "")?
+        std.sys.write_text(temp.join("c/.app/Contents/Info.plist")?, "")?
         std.sys.Fs.symlink(temp.path(), temp.join("loop")?)?
         std.sys.Fs.symlink(temp.path(), temp.join("b/node_modules/loop")?)?
         std.sys.Fs.make_dir_all(temp.join("d")?)?
@@ -133,7 +138,7 @@ test "scan outermost targets only, sort ties, and never follow links" {
         defer root.close_quiet()
         let found = scanned(root, true, false)?
         assert found.warnings.is_empty()
-        assert found.items.map { item => "${item.project} ${item.size}" } == ["a 8192", "b 0", "c 0"]
+        assert found.items.map { item => "${item.project} ${item.size}" } == ["a 8192", "b 0", "c 0", "c/.app/Contents 0"]
         assert found.items.all { item => item.pending == 0 }
         for link in ["loop", "loop/a", "b/node_modules/loop/a"] { assert !opens(root, link) }
         assert opens(root, "a/node_modules/dep")
@@ -202,6 +207,38 @@ test "batch and portable size walks agree on wide trees with symlinks" {
         assert size >= 256 * 4096
         assert walked(modules, false)? == size
         assert scanned(root, true, false)?.items[0].size == size
+    }
+}
+
+test "picker frame fits within 40 columns and wide status notes fit" {
+    let items: Vec<Target> = [
+        Target { project: "apps/very-long-frontend-workspace-name", size: 999_999_999, pending: 1, marked: true },
+        Target { project: "packages/other-project", size: 8192, error: "contains another volume" },
+    ]
+    for width in [40u64, 63u64, 80u64] {
+        for cursor in [0u64, 1u64] {
+            let view = View {
+                base: "/Users/example/Developer/very-long-workspace-root-path",
+                sizes: true, color: false, cursor, page: 4, width, scanning: true, skipped: 12
+            }
+            let out = frame(view, items)
+            for raw in out.split("\r\n") {
+                let clean = ""
+                let i: u64 = 0
+                while i < raw.len() {
+                    if raw.byte(i) == 0x1b && i + 1 < raw.len() && raw.byte(i + 1) == '[' {
+                        i += 2
+                        while i < raw.len() && (raw.byte(i) < 0x40 || raw.byte(i) > 0x7e) { i += 1 }
+                        if i < raw.len() { i += 1 }
+                    } else {
+                        let dec = std.text.decode_char(raw, i)
+                        clean.push(raw[i..i + dec.len])
+                        i += dec.len
+                    }
+                }
+                assert std.text.str_width(clean) <= width
+            }
+        }
     }
 }
 

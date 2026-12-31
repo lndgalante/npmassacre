@@ -108,7 +108,8 @@ def drive(argv, *steps):
             seen += os.read(master, 65536)
         times.append((time.perf_counter_ns() - start) / 1e6)
         seen = seen[match.end():]
-        os.write(master, keys)
+        if keys:
+            os.write(master, keys)
     try:
         while os.read(master, 65536):
             pass

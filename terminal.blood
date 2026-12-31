@@ -29,6 +29,7 @@ priv fn key(mut keys: Keys, timeout: i32) -> u32 needs { std.os.Libc } {
                 if ready < 0 { return 'q' }
                 let bytes = [0u8; 256]
                 let (n, _) = std.os.term_exit_read_owned_once(0, mut bytes)
+                if n == -std.os.EINTR.to_i64() || n == -std.os.EAGAIN.to_i64() { return 0 }
                 if n <= 0 { return 'q' }
                 keys.buffer.push_bytes(bytes[..n.to_u64()])
             }
@@ -45,18 +46,23 @@ priv fn draw(s: str) needs { std.os.Libc } fails { std.sys.IoError } {
     if code != 0 { fail std.sys.io_of(code, "<terminal>") }
 }
 
+priv fn apply(mut dst: Target, src: Target) -> bool {
+    if dst.size == src.size && dst.pending == src.pending && dst.error == src.error { return false }
+    dst.size = src.size
+    dst.pending = src.pending
+    dst.error = src.error.clone()
+    dst.marked = dst.marked && dst.error.is_empty()
+    true
+}
+
 // Copies what the workers found so far. Their list only grows, so a position
 // identifies the same folder until the picker sorts its own copy.
-priv fn sync(scan: Scan, mut items: Vec<Target>) -> bool {
-    scan.found.with { mut f =>
-        let changed = items.len() < f.items.len()
+priv fn sync(scan: Scan, mut items: Vec<Target>, mut skipped: u64) -> bool {
+    scan.found.with { f =>
+        let changed = items.len() < f.items.len() || skipped != f.warnings.len()
+        skipped = f.warnings.len()
         for i in 0..items.len() {
-            if items[i].pending == 0 { continue }
-            changed = true
-            items[i].size = f.items[i].size
-            items[i].pending = f.items[i].pending
-            items[i].error = f.items[i].error.clone()
-            items[i].marked = items[i].marked && items[i].error.is_empty()
+            if items[i].pending != 0 && apply(mut items[i], f.items[i]) { changed = true }
         }
         for i in items.len()..f.items.len() { items.push(f.items[i].clone()) }
         changed
@@ -92,10 +98,20 @@ priv fn frame(view: View, items: Vec<Target>) -> str {
             sure = sure && item.pending == 0
         }
     }
-    let out = "\x1b[H\x1b[K\r\n  ${accent}npmassacre$reset   ${items.len()} found"
-    if view.skipped > 0 { out.push("   ${view.skipped} unreadable") }
-    if view.sizes { out.push("   ${at_least(total, exact)}") }
-    if view.scanning { out.push("   scanning") }
+    let gap = if view.width >= 56 { "   " } else { "  " }
+    let used: u64 = 12
+    let out = "\x1b[H\x1b[K\r\n  ${accent}npmassacre$reset"
+    for part in [
+        "${items.len()} found",
+        if view.sizes { at_least(total, exact) } else { "" },
+        if view.skipped > 0 { "${view.skipped} unreadable" } else { "" },
+        if view.scanning { "scanning" } else { "" },
+    ] {
+        if !part.is_empty() && used + gap.len() + part.len() <= view.width {
+            out.push("$gap$part")
+            used += gap.len() + part.len()
+        }
+    }
     out.push("\x1b[K\r\n  $dim${ui.tokens.fit(view.base, view.width - 3, .Left)}$reset\x1b[K\r\n\x1b[K\r\n")
     let start = view.cursor / view.page * view.page
     for i in start..std.num.min(items.len(), start + view.page) {
@@ -112,18 +128,24 @@ priv fn frame(view: View, items: Vec<Target>) -> str {
     }
     let position = if items.is_empty() { 0 } else { view.cursor + 1 }
     let marked = if view.sizes && count > 0 { " · ${at_least(chosen, sure)}" } else { "" }
-    out.push("\x1b[K\r\n  $position/${items.len()}    $accent$count selected$marked$reset")
+    let left = "  $position/${items.len()}"
+    let sel = "$count selected$marked"
+    let sel_w = std.text.str_width(sel)
+    let sep = if left.len() + 4 + sel_w <= view.width { "    " } else { "  " }
+    let status_w = left.len() + sep.len() + sel_w
+    out.push("\x1b[K\r\n$left$sep$accent$sel$reset")
     if !items.is_empty() {
         let item = items[view.cursor]
         let note = if item.stray && item.error.is_empty() { "no package.json" } else { item.error.clone() }
-        if !note.is_empty() && view.width >= 63 { out.push("    $dim$note$reset") }
+        if !note.is_empty() && status_w + 4 + note.len() <= view.width { out.push("    $dim$note$reset") }
     }
     let review = if view.scanning { "enter stop and review" } else { "enter review" }
-    if view.width >= 74 {
-        out.push("\x1b[K\r\n  ↑↓ move   space mark   a all   $review   q quit\x1b[K\x1b[J")
+    let help = if view.width >= 74 {
+        "↑↓ move   space mark   a all   $review   q quit"
     } else {
-        out.push("\x1b[K\r\n  ↑↓  space mark  ${if view.scanning { "scanning" } else { review }}  q quit\x1b[K\x1b[J")
+        "↑↓  space mark  ${if view.scanning { "scanning" } else { review }}  q quit"
     }
+    out.push("\x1b[K\r\n  $help\x1b[K\x1b[J")
     out
 }
 
@@ -147,8 +169,7 @@ priv fn pick(job: std.tasks.Task<(), std.tasks.NoError>, scan: Scan, color: bool
         if view.scanning {
             // Ask first, so this copy includes the final results.
             view.scanning = !job.is_finished()
-            refresh = sync(scan, mut items) || !view.scanning || refresh
-            view.skipped = scan.found.with { mut f => f.warnings.len() }
+            refresh = sync(scan, mut items, mut view.skipped) || !view.scanning || refresh
             if !view.scanning {
                 if items.is_empty() { return .Some(move items) }
                 let project = items[view.cursor].project.clone()
@@ -211,6 +232,19 @@ priv fn interactive(root: std.os.DirFd, scan: Scan, color: bool) -> Option<Vec<T
         let picked = try pick(job, scan, color)
         scan.stopped.store(true, .Relaxed)
         job.join_ok()
-        picked?
+        let result = picked?
+        let .Some(list) = result else { return .None }
+        if list.is_empty() { return .Some(move list) }
+        // Refresh items whose measurements finished after the last frame,
+        // unmarking any folder that turned out to cross another volume.
+        scan.found.with { f =>
+            for item in mut list {
+                if !item.marked || item.pending == 0 { continue }
+                if (f.items.find_index { live => live.project == item.project }) is .Some(i) {
+                    let _ = apply(mut item, f.items[i])
+                }
+            }
+        }
+        if (list.any { item => item.marked }) { .Some(move list) } else { .None }
     }
 }
