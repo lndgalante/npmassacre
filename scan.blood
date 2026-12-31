@@ -90,6 +90,7 @@ priv struct Target {
     id: Option<std.sys.FileId> = .None
     changed: i64 = 0
     size: u64 = 0
+    links: Vec<HardLink> = []
     // Folders not measured. Only a finished scan with no failures gets to 0.
     pending: u64 = 0
     error: str = ""
@@ -112,6 +113,7 @@ pub struct Scan {
     device: u64
     sizes: bool
     interactive: bool
+    desktop: bool = false
     stopped: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     found: std.sync.Mutex<Found> = std.sync.Mutex.new(Found {})
 }
@@ -222,6 +224,27 @@ priv fn ignored(name: str) -> bool {
     }
 }
 
+// A startup disk scan also encounters system files and package managers.
+// Their bundled dependencies are not project installations.
+priv fn managed(parent: [u8], name: str) -> bool {
+    if parent.is_empty() {
+        return name.starts_with(".") || match name {
+            "Applications" | "Library" | "Volumes" | "dev" | "private" | "cores" => true
+            _ => false
+        }
+    }
+    if std.bytes.eq(parent, b"opt") { return name == "homebrew" || name == "local" }
+    if std.bytes.eq(parent, b"usr/local") {
+        return name == "Cellar" || name == "Caskroom" || name == "Homebrew" || name == "lib"
+    }
+    false
+}
+
+priv fn has_manifest(dir: std.os.DirFd) -> bool needs { std.os.Libc } {
+    let .Some(st) = (try dir.fstatat("package.json", std.os.AT_SYMLINK_NOFOLLOW)).ok() else { return false }
+    std.sys.stat_meta(st).kind == .File
+}
+
 priv fn explore(dir: std.os.DirFd, dir_id: Option<std.sys.FileId>, job: Job, scan: Scan, mut found: Vec<Job>, mut buf: std.bytes.Bytes)
     needs { std.os.Libc } fails { std.os.Errno }
 {
@@ -240,7 +263,8 @@ priv fn explore(dir: std.os.DirFd, dir_id: Option<std.sys.FileId>, job: Job, sca
         if name == MODULES {
             // One that is gone again must not hide the rest of this folder.
             record(dir, buf, entry, job, scan, mut found) catch { e => if e.code != std.os.ENOENT { fail e } }
-        } else if !(ignored(name) || (home && (name.starts_with(".") || name == "Library")) || (system && name == "System")) {
+        } else if !(ignored(name) || (home && (name.starts_with(".") || name == "Library")) || (system && name == "System")
+            || (scan.desktop && scan.base == "/" && managed(job.path, name))) {
             found.push(Job { path: join(job.path, raw) })
         }
     }
@@ -254,11 +278,12 @@ priv fn record(dir: std.os.DirFd, buf: std.bytes.Bytes, entry: std.os.RawDirent,
     }
     let item = Target { project: move project }
     let lib = std.path.join(scan.base, item.project).ends_with("/lib")
-    let manifest = (scan.interactive || lib) && dir.access_bytes(b"package.json", 0)
+    let manifest = if scan.desktop { has_manifest(dir) } else { (scan.interactive || lib) && dir.access_bytes(b"package.json", 0) }
     // A Node.js installation keeps npm itself and global commands here.
     if !manifest && lib && dir.access_bytes(b"node_modules/npm", 0) { return }
     let meta = std.sys.stat_meta(dir.fstatat(MODULES, std.os.AT_SYMLINK_NOFOLLOW)?)
     if meta.kind != .Dir { return }
+    if scan.desktop && !(dir.access_bytes(b".", W_OK) && dir.access_bytes(b"node_modules", W_OK)) { return }
     let .Some(id) = meta.file_id() else { fail std.os.Errno { code: std.os.EIO } }
     let path = join(job.path, std.bytes.of_str(MODULES))
     let mounted = (std.os.target() is .Linux) && {
@@ -290,13 +315,13 @@ priv fn visit(root: std.os.DirFd, job: Job, scan: Scan, mut found: Vec<Job>, mut
 {
     if scan.stopped.load(.Relaxed) { return }
     let before = found.len()
-    let bytes: u64 = 0
+    let usage = Usage { desktop: scan.desktop }
     let code: i32 = 0
     try {
         let dir = open_below(root, job.path, false)?
         defer dir.close_quiet()
         if job.item.is_some() {
-            measure(dir, job, scan.device, mut found, mut buf, mut bytes)?
+            measure(dir, job, scan.device, mut found, mut buf, mut usage)?
         } else {
             let (same, dir_id) = on_volume(dir, scan.device, !job.path.is_empty())?
             if same {
@@ -314,7 +339,8 @@ priv fn visit(root: std.os.DirFd, job: Job, scan: Scan, mut found: Vec<Job>, mut
     let queued = found.len() - before
     scan.found.with { mut f =>
         if job.item is .Some(i) {
-            f.items[i].size += bytes
+            f.items[i].size += usage.bytes
+            if !usage.links.is_empty() { f.items[i].links.append_copy(usage.links) }
             f.items[i].pending += queued
             if !failed { f.items[i].pending -= 1 }
             if code == std.os.EXDEV { f.items[i].error = "contains another volume" }

@@ -1,0 +1,4 @@
+module NpmassacreCore {
+    header "../../.build/native/npmassacre.h"
+    export *
+}

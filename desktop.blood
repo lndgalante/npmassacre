@@ -1,0 +1,131 @@
+namespace npmassacre
+
+// The menu bar app links these entry points directly. A scan owns the identities
+// it observed. Swift can select an index in that scan, never supply a path to delete.
+priv struct DesktopScan {
+    base: str
+    root: std.sys.FileId
+    items: Vec<Target>
+}
+
+@derive(Copy)
+@repr(C)
+pub struct DesktopTotals {
+    count: u64 = 0
+    skipped: u64 = 0
+    shared: u64 = 0
+    bulk_shared: u64 = 0
+}
+
+@derive(Copy)
+priv struct Owners {
+    first: u64
+    remaining: u64
+    manual: bool = false
+}
+
+// A hard link into a store outside the selection frees no file blocks. When
+// every name is accounted for, charge the file once, either to its sole
+// project or to the combined estimate. Visit projects together, in order.
+priv fn count_links(mut items: Vec<Target>, mut totals: DesktopTotals) {
+    let files = Map.new<u64, Owners>()
+    for i in 0..items.len() {
+        let links = std.mem.replace(mut items[i].links, [])
+        for link in links {
+            let owners = files.remove(link.inode) ?? Owners { first: i, remaining: link.count }
+            owners.remaining -= 1
+            owners.manual = owners.manual || items[i].stray
+            if owners.remaining > 0 {
+                files.insert(link.inode, move owners)
+            } else if owners.first == i {
+                items[i].size += link.bytes
+            } else {
+                totals.shared += link.bytes
+                if !owners.manual { totals.bulk_shared += link.bytes }
+            }
+        }
+    }
+}
+
+priv fn desktop_scan(base: str, home: [u8], mut totals: DesktopTotals) -> u64
+    needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.os.Errno }
+{
+    if !base.starts_with("/") || base.contains("\x00") { return 0 }
+    let root = std.os.DirFd.open_dir_nofollow(base)?
+    defer root.close_quiet()
+    let .Some(id) = std.sys.stat_meta(root.borrow().fstat()?).file_id() else { return 0 }
+    let scan = Scan {
+        base: base.clone()
+        home: std.sys.stat_meta(std.os.stat_bytes(home) ?? std.sys.zero_stat()).file_id()
+        device: id.dev
+        sizes: true
+        interactive: true
+        desktop: true
+    }
+    defer scan.close()
+    discover(root, scan)
+    let found = scan.found.with { mut f => std.mem.replace(mut f, Found {}) }
+    let items = std.mem.replace(mut found.items, [])
+    items.retain { item => item.pending == 0 && item.error.is_empty() }
+    totals = DesktopTotals { count: items.len(), skipped: found.warnings.len() }
+    count_links(mut items, mut totals)
+    order(mut items)
+    let snapshot = DesktopScan { base: base.clone(), root: id, items: move items }
+    std.hot.try_box_new_shared(move snapshot).ok() ?? 0
+}
+
+@export("npmassacre_scan")
+pub fn scan_desktop(path: [u8], home: [u8], mut totals: DesktopTotals) -> u64 {
+    let .Some(base) = (try std.text.from_utf8_slice(path)).ok() else { return 0 }
+    provide { std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        desktop_scan(base, home, mut totals) ?? 0
+    }
+}
+
+// Return the required buffer length, even if a deep path did not fit.
+@export("npmassacre_project")
+pub fn desktop_project(handle: u64, index: u64, mut path: [u8], mut size: u64, mut stray: bool) -> u64 {
+    let row = std.hot.try_with_box<DesktopScan, (str, u64, bool)>(handle) { snapshot =>
+        if index >= snapshot.items.len() { return ("", 0, false) }
+        let item = snapshot.items[index]
+        (target_path(item, snapshot.base), item.size, item.stray)
+    }
+    let .Some((name, bytes, review)) = row else { return 0 }
+    size = bytes
+    stray = review
+    if name.len() <= path.len() { let _ = std.slice.copy_from(mut path, name) }
+    name.len()
+}
+
+priv fn clean_desktop(snapshot: DesktopScan, index: u64, individual: bool) -> str
+    needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno }
+{
+    if index >= snapshot.items.len() { return "Scan again to find this project." }
+    let item = snapshot.items[index].clone()
+    if item.stray && !individual { return "Review this folder individually." }
+    let root = std.os.DirFd.open_dir_nofollow(snapshot.base)?
+    defer root.close_quiet()
+    if std.sys.stat_meta(root.borrow().fstat()?).file_id() != .Some(snapshot.root) {
+        fail std.os.Errno { code: std.os.EAGAIN }
+    }
+    item.marked = true
+    remove_one(root, snapshot.base, item, !item.stray)?
+}
+
+@export("npmassacre_clean")
+pub fn desktop_clean(handle: u64, index: u64, individual: bool, mut error: [u8]) -> bool {
+    let .Some(snapshot) = std.hot.try_box_take<DesktopScan>(handle) else { return false }
+    defer { let _ = std.hot.try_box_put(handle, move snapshot) }
+    provide { std.os.Libc, std.tasks.PoolTasks } {
+        let reason = clean_desktop(snapshot, index, individual) catch {
+            e => if e.code == std.os.EAGAIN { "The folder changed. Scan again." } else { e.message() }
+        }
+        let _ = std.slice.copy_from(mut error, reason)
+        reason.is_empty()
+    }
+}
+
+@export("npmassacre_release")
+pub fn release_desktop(handle: u64) {
+    let _ = std.hot.try_box_drop<DesktopScan>(handle)
+}

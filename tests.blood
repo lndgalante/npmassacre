@@ -177,17 +177,17 @@ test "refuse traversal and do not delete a replacement directory" {
 
 // The size below a folder, without any threads.
 priv fn walked(root: std.os.DirFd, each: bool) -> u64 needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno } {
-    let bytes: u64 = 0
+    let usage = Usage {}
     let device = std.sys.stat_dev(root.borrow().fstat()?)
     let jobs: Vec<Job> = [Job {}]
     let buf = std.bytes.Bytes.zeroed(CHUNK)
     while (try jobs.pop()).ok() is .Some(job) {
         let dir = open_below(root, job.path, false)?
         defer dir.close_quiet()
-        if each { measure_each(dir, job, device, mut jobs, mut buf, mut bytes)? }
-        else { measure(dir, job, device, mut jobs, mut buf, mut bytes)? }
+        if each { measure_each(dir, job, device, mut jobs, mut buf, mut usage)? }
+        else { measure(dir, job, device, mut jobs, mut buf, mut usage)? }
     }
-    bytes
+    usage.bytes
 }
 
 test "batch and portable size walks agree on wide trees with symlinks" {
@@ -254,5 +254,59 @@ test "non-interactive targets cannot authorize removal" {
         item.marked = true
         assert (try remove_one(root, temp.path(), item)).is_err()
         assert std.sys.Fs.exists(modules)?
+    }
+}
+
+test "desktop review belongs to one scan and cannot bulk clean unknown projects" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let app = temp.join("app/node_modules")?
+        let loose = temp.join("loose/node_modules")?
+        std.sys.Fs.make_dir_all("$app/pkg")?
+        std.sys.Fs.make_dir_all(loose)?
+        std.sys.write_text(temp.join("app/package.json")?, "{}")?
+        std.sys.Fs.symlink(temp.join("app/package.json")?, temp.join("loose/package.json")?)?
+        let totals = DesktopTotals {}
+        let handle = scan_desktop(temp.path(), temp.path(), mut totals)
+        assert handle != 0 && totals.count == 2 && totals.skipped == 0
+        let buf = std.bytes.Bytes.zeroed(1024)
+        let size: u64 = 0
+        let stray = false
+        assert desktop_project(handle, 0, mut buf.slice_mut(0, 1), mut size, mut stray) == app.len()
+        assert size == 4096 && !stray
+        let len = desktop_project(handle, 1, mut buf.slice_mut(0, 1024), mut size, mut stray)
+        assert std.bytes.eq(buf.view_range(0, len), loose) && stray
+        assert !desktop_clean(handle, 2, true, mut buf.slice_mut(0, 1024))
+        assert !desktop_clean(handle, 1, false, mut buf.slice_mut(0, 1024))
+        assert std.sys.Fs.exists(loose)?
+        assert desktop_clean(handle, 0, false, mut buf.slice_mut(0, 1024))
+        assert !std.sys.Fs.exists(app)? && std.sys.Fs.exists(temp.join("app/package.json")?)?
+        release_desktop(handle)
+        assert !desktop_clean(handle, 1, true, mut buf.slice_mut(0, 1024))
+        assert std.sys.Fs.exists(loose)?
+    }
+}
+
+test "desktop refuses a changed folder or a project that lost its manifest" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        for name in ["a", "b"] {
+            std.sys.Fs.make_dir_all(temp.join("$name/node_modules")?)?
+            std.sys.write_text(temp.join("$name/package.json")?, "{}")?
+        }
+        let totals = DesktopTotals {}
+        let handle = scan_desktop(temp.path(), temp.path(), mut totals)
+        defer release_desktop(handle)
+        assert totals.count == 2
+        std.sys.Fs.remove(temp.join("a/package.json")?)?
+        std.sys.Fs.rename(temp.join("b/node_modules")?, temp.join("old")?)?
+        std.sys.Fs.make_dir_all(temp.join("b/node_modules/replacement")?)?
+        let buf = std.bytes.Bytes.zeroed(256)
+        assert !desktop_clean(handle, 0, false, mut buf.slice_mut(0, 256))
+        assert !desktop_clean(handle, 1, true, mut buf.slice_mut(0, 256))
+        assert std.sys.Fs.exists(temp.join("a/node_modules")?)?
+        assert std.sys.Fs.exists(temp.join("b/node_modules/replacement")?)?
     }
 }

@@ -15,6 +15,35 @@ npm install -g npmassacre
 
 Prebuilt binaries (`macos-arm64`, `linux-arm64`, `linux-x86_64`) are also on [GitHub Releases](https://github.com/lndgalante/npmassacre/releases).
 
+## macOS menu bar
+
+On Apple silicon with macOS 15 or later, use the [source build tools](#build-from-source) and Swift 6 to build and launch the native app.
+
+```sh
+make run-app
+```
+
+Click or right-click the [Node.js icon](https://nodejs.org/en/about/branding) beside the estimated cleanup size. The icon fills from the bottom as free space on your disk increases.
+
+- **Clean All…** reviews projects with a regular `package.json`.
+- **Projects** lists sizes, largest first. Choose a project to clean it alone. Folders without a manifest need individual review.
+- **Auto-Clean…** schedules recurring cleanup and lets you choose projects to keep. It starts off.
+- **Quit npmassacre** stops the app. It doesn't launch at login.
+
+Manual cleanup shows the full paths before permanent deletion. Escape and Return both cancel the review. The app refreshes after cleanup, on wake, after dependency changes and periodically. Click the refresh arrow or press ⌘R in the menu to scan again.
+
+The app scans writable project installations on the startup disk. It skips system and application files, hidden home folders, your Library, tool caches, symlinks, other volumes and folders it can't fully measure. macOS may request access to Desktop, Documents or Downloads. Hard-linked files count once when all their links are included. Shared APFS storage and snapshots can affect the space actually freed.
+
+`make app` builds a self-contained `.build/npmassacre.app` with a local signature. Copy it to Applications to keep it. `make app-zip` packages the same bundle. To limit a scan to one tree, quit the app first and run `open .build/npmassacre.app --args --root "$HOME/Developer"`.
+
+### Schedule cleanup
+
+1. Open **Auto-Clean…** and switch on **Clean automatically**. Choose a first date and time. The default is weekly, or you can choose any interval from 1 to 365 days.
+2. Under **Keep projects**, check the projects to skip. Use **Add Folder…** for a project that has no installation yet. The keep list matches exact project paths, so it survives reinstalls. Select each workspace you want to keep and update its path if you move it.
+3. Click **Enable…** and confirm. Each run scans again and **permanently deletes eligible `node_modules` without another prompt**, including new projects. It skips kept projects and folders without a regular `package.json`. The keep list applies only to Auto-Clean.
+
+The menu shows the next run. Open **Auto-Clean…** to see the last result, change settings or switch it off and save. **Stop This Cleanup** finishes the current folder and leaves the schedule intact. A missed cleanup runs once on wake or next launch. Each `--root` has separate settings.
+
 ## Usage
 
 ```sh

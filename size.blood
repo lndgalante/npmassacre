@@ -1,32 +1,57 @@
 namespace npmassacre
 
+@derive(Copy)
+priv struct HardLink {
+    inode: u64
+    count: u64
+    bytes: u64
+}
+
+priv struct Usage {
+    bytes: u64 = 0
+    desktop: bool = false
+    links: Vec<HardLink> = []
+}
+
+// The menu estimates reclaimable space. Defer multiply linked files until
+// the scan knows how many names are inside eligible installations.
+@inline
+priv fn Usage.add(mut usage: Usage, bytes: u64, inode: u64, count: u64) {
+    if !usage.desktop || count <= 1 {
+        usage.bytes += bytes
+    } else if bytes > 0 && inode != 0 {
+        usage.links.push(HardLink { inode, count, bytes })
+    }
+}
+
 // Like npkill, estimate allocated bytes from 512-byte blocks plus one 4 KiB
 // allowance per subfolder. Queue the subfolders and add this folder's files.
-priv fn measure(dir: std.os.DirFd, job: Job, device: u64, mut found: Vec<Job>, mut buf: std.bytes.Bytes, mut bytes: u64)
+priv fn measure(dir: std.os.DirFd, job: Job, device: u64, mut found: Vec<Job>, mut buf: std.bytes.Bytes, mut usage: Usage)
     needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno }
 {
     // macOS returns names and allocated sizes together.
     let count = match walk.bulk_try_first_chunk(dir, .Identity, mut buf, CHUNK)? {
         .Count(count) => count
-        .Unsupported => return measure_each(dir, job, device, mut found, mut buf, mut bytes)?
+        .Unsupported => return measure_each(dir, job, device, mut found, mut buf, mut usage)?
     }
     while count > 0 {
         let at: u64 = 0
         for _ in 0..count.to_u64() {
             match walk.bulk_decode_rec(buf, at, device) {
-                .Entry { rec_end, noff, raw_len, entry_err, has_objtype, objtype, dev, mnt_status, ret_file, dsize, .. } => {
+                .Entry { rec_end, noff, raw_len, entry_err, has_objtype, objtype, dev, mnt_status, ret_file, dsize, ino, nlink, .. } => {
                     at = rec_end
                     let kind = walk.darwin_objtype_kind(objtype)
                     let sized = (ret_file & walk.DARWIN_ATTR_FILE_ALLOCSIZE) != 0
+                        && (!usage.desktop || (ret_file & walk.DARWIN_ATTR_FILE_LINKCOUNT) != 0)
                     if entry_err != 0 || !has_objtype || (kind == .File && !sized) {
                         // The volume left something out.
-                        measure_one(dir, job, device, mut found, buf, noff, raw_len, mut bytes)?
+                        measure_one(dir, job, device, mut found, buf, noff, raw_len, mut usage)?
                     } else if kind == .File {
-                        bytes += dsize
+                        usage.add(dsize, ino, nlink.to_u64())
                     } else if kind == .Dir {
                         // The low bits mark mount points and automount triggers.
                         if (mnt_status & 3) != 0 || dev != device { fail std.os.Errno { code: std.os.EXDEV } }
-                        bytes += 4096
+                        usage.bytes += 4096
                         found.push(Job { path: join(job.path, buf.view_range(noff, noff + raw_len)), item: job.item })
                     }
                 }
@@ -38,47 +63,42 @@ priv fn measure(dir: std.os.DirFd, job: Job, device: u64, mut found: Vec<Job>, m
     }
 }
 
-priv fn measure_each(dir: std.os.DirFd, job: Job, device: u64, mut found: Vec<Job>, mut buf: std.bytes.Bytes, mut bytes: u64)
+priv fn measure_each(dir: std.os.DirFd, job: Job, device: u64, mut found: Vec<Job>, mut buf: std.bytes.Bytes, mut usage: Usage)
     needs { std.os.Libc } fails { std.os.Errno }
 {
     let cur = std.os.DirCursor.new()
     while cur.next(dir, mut buf, CHUNK)? is .Some(entry) {
         if entry.dtype != DT_UNKNOWN && entry.dtype != DT_DIR && entry.dtype != DT_REG { continue }
-        measure_one(dir, job, device, mut found, buf, entry.name_off, entry.name_len, mut bytes)?
+        measure_one(dir, job, device, mut found, buf, entry.name_off, entry.name_len, mut usage)?
     }
 }
 
 priv fn measure_one(
-    dir: std.os.DirFd, job: Job, device: u64, mut found: Vec<Job>, buf: std.bytes.Bytes, at: u64, len: u64, mut bytes: u64
+    dir: std.os.DirFd, job: Job, device: u64, mut found: Vec<Job>, buf: std.bytes.Bytes, at: u64, len: u64, mut usage: Usage
 ) needs { std.os.Libc } fails { std.os.Errno } {
-    let (kind, dev, blocks) = if std.os.target() is .Linux {
-        let stx = std.os.zero_statx()
-        if (statx_entry(dir, buf, at, len, std.os.STATX_TYPE | std.os.STATX_BLOCKS, mut stx) catch {
-            e => if e.code == std.os.ENOENT { return } else { fail e }
-        }) {
-            let ft = stx.mode & 0xF000
-            let k: std.sys.FileKind = if ft == 0x4000 { .Dir } else if ft == 0x8000 { .File } else { .Other }
-            if k == .Dir && is_mount_root(stx) { fail std.os.Errno { code: std.os.EXDEV } }
-            (k, stx.dev(), stx.blocks)
-        } else {
-            let st = std.sys.zero_stat()
-            dir.fstatat_in(buf, at, len, mut st, std.os.AT_SYMLINK_NOFOLLOW) catch {
-                e => if e.code == std.os.ENOENT { return } else { fail e }
-            }
-            (std.sys.stat_meta(st).kind, std.sys.stat_dev(st), std.num.max(std.sys.stat_blocks(st), 0).to_u64())
-        }
+    let stx = std.os.zero_statx()
+    let extra = if usage.desktop { std.os.STATX_INO | std.os.STATX_NLINK } else { 0 }
+    let mask = std.os.STATX_TYPE | std.os.STATX_BLOCKS | extra
+    let (kind, dev, blocks, inode, links) = if (statx_entry(dir, buf, at, len, mask, mut stx) catch {
+        e => if e.code == std.os.ENOENT { return } else { fail e }
+    }) {
+        let ft = stx.mode & 0xF000
+        let k: std.sys.FileKind = if ft == 0x4000 { .Dir } else if ft == 0x8000 { .File } else { .Other }
+        if k == .Dir && is_mount_root(stx) { fail std.os.Errno { code: std.os.EXDEV } }
+        (k, stx.dev(), stx.blocks, stx.ino, stx.nlink.to_u64())
     } else {
         let st = std.sys.zero_stat()
         dir.fstatat_in(buf, at, len, mut st, std.os.AT_SYMLINK_NOFOLLOW) catch {
             e => if e.code == std.os.ENOENT { return } else { fail e }
         }
-        (std.sys.stat_meta(st).kind, std.sys.stat_dev(st), std.num.max(std.sys.stat_blocks(st), 0).to_u64())
+        let allocated = std.num.max(std.sys.stat_blocks(st), 0).to_u64()
+        (std.sys.stat_meta(st).kind, std.sys.stat_dev(st), allocated, std.sys.stat_ino(st), std.sys.stat_nlink(st))
     }
     if kind == .Dir {
         if dev != device { fail std.os.Errno { code: std.os.EXDEV } }
-        bytes += 4096
+        usage.bytes += 4096
         found.push(Job { path: join(job.path, buf.view_range(at, at + len)), item: job.item })
     } else if kind == .File {
-        bytes += blocks * 512
+        usage.add(blocks * 512, inode, links)
     }
 }

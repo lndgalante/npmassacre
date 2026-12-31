@@ -103,7 +103,7 @@ priv fn clear(root: std.os.DirFd, device: u64) -> Cleared needs { std.os.Libc, s
 
 // Refuses anything that is not the folder on the review list before touching
 // its contents. Returns why some of them are left, or an empty string.
-priv fn remove_one(root: std.os.DirFd, base: str, item: Target) -> str
+priv fn remove_one(root: std.os.DirFd, base: str, item: Target, require_manifest: bool = false) -> str
     needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno }
 {
     let plain = item.project.is_empty() || item.project.split("/").all { name =>
@@ -117,6 +117,7 @@ priv fn remove_one(root: std.os.DirFd, base: str, item: Target) -> str
     }
     let parent = open_below(root, std.bytes.of_str(item.project), true)?
     defer parent.close_quiet()
+    if require_manifest && !has_manifest(parent) { fail std.os.Errno { code: std.os.EAGAIN } }
     let dir = parent.open_dir_at_nofollow(MODULES)?
     defer dir.close_quiet()
     let meta = std.sys.stat_meta(dir.borrow().fstat()?)

@@ -20,3 +20,8 @@ install: build
 
 bench: build
 	python3 bench.py "$(NPKILL)"
+
+ifeq ($(shell uname -s),Darwin)
+include macOS/Makefile.inc
+test: test-app
+endif

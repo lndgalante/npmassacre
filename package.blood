@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     toolchain: "0.0.28"
     entry: "npmassacre.main"
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["npmassacre_scan", "npmassacre_project", "npmassacre_clean", "npmassacre_release"] }
     deps: [
         Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
