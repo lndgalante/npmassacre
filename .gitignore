@@ -1,7 +1,7 @@
 .blood/
 .tools/
 .build/
-.cloudflare/
+.wrangler/
 __pycache__/
 /npmassacre
 *.exe
