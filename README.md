@@ -17,7 +17,9 @@ Prebuilt binaries (`macos-arm64`, `linux-arm64`, `linux-x86_64`) are also on [Gi
 
 ## macOS menu bar
 
-On Apple silicon with macOS 15 or later, use the [source build tools](#build-from-source) and Swift 6 to build and launch the native app.
+[Download for Mac](https://npmassacre.com/npmassacre.dmg) (Apple silicon, macOS 15 or later) and drag the app to Applications. macOS blocks the first launch because Apple hasn't notarized the app yet. Try to open it once, then click Open Anyway in System Settings, under Privacy & Security.
+
+To build and launch it yourself, use the [source build tools](#build-from-source) and Swift 6.
 
 ```sh
 make run-app
@@ -34,7 +36,7 @@ Manual cleanup shows the full paths before permanent deletion. Escape and Return
 
 The app scans writable project installations on the startup disk. It skips system and application files, hidden home folders, your Library, tool caches, symlinks, other volumes and folders it can't fully measure. macOS may request access to Desktop, Documents or Downloads. Hard-linked files count once when all their links are included. Shared APFS storage and snapshots can affect the space actually freed.
 
-`make app` builds a self-contained `.build/npmassacre.app` with a local signature. Copy it to Applications to keep it. `make app-zip` packages the same bundle. To limit a scan to one tree, quit the app first and run `open .build/npmassacre.app --args --root "$HOME/Developer"`.
+`make app` builds a self-contained `.build/npmassacre.app` with a local signature. Copy it to Applications to keep it. `make app-zip` packages the same bundle, and `make dmg` puts it in a disk image. To limit a scan to one tree, quit the app first and run `open .build/npmassacre.app --args --root "$HOME/Developer"`.
 
 ### Schedule cleanup
 
