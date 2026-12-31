@@ -1,0 +1,202 @@
+namespace npmassacre
+
+priv const ENTER: str = "\x1b[?1049h\x1b[?25l\x1b[?2004h"
+priv const LEAVE: str = "\x1b[?2004l\x1b[?25h\x1b[?1049l"
+priv const REDRAW: str = "\x1b[H\x1b[J"
+
+priv struct Keys {
+    stream: terminal.InputStream = terminal.input_stream()
+    buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+// Drain one decoded key at a time. Ignore paste, release and mouse events.
+priv fn key(mut keys: Keys, timeout: i32) -> u32 needs { std.os.Libc } {
+    loop {
+        let event = terminal.decode(mut keys.stream, keys.buffer, std.perf.now_ns())
+        terminal.compact_input(mut keys.stream, mut keys.buffer)
+        match event {
+            .Key { code, mods, kind, .. } => {
+                if kind == terminal.KEY_RELEASE { continue }
+                if mods == terminal.MOD_CTRL && (code == 'c' || code == 'd') { return 'q' }
+                if mods == 0 || mods == terminal.MOD_SHIFT { return code }
+            }
+            .None => {
+                let wait = if keys.stream.deadline != 0 { std.num.min(timeout, 30) } else { timeout }
+                let ready = std.os.term_poll(0, std.os.POLLIN, wait)
+                if ready == 0 || ready == -std.os.EINTR { return 0 }
+                if ready < 0 { return 'q' }
+                let bytes = [0u8; 256]
+                let (n, _) = std.os.term_exit_read_owned_once(0, mut bytes)
+                if n <= 0 { return 'q' }
+                keys.buffer.push_bytes(bytes[..n.to_u64()])
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn quit(k: u32) -> bool { k == 'q' || k == terminal.KEY_ESCAPE }
+
+priv fn draw(s: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    let code = std.os.term_exit_write_bounded(1, s, 2000)
+    if code != 0 { fail std.sys.io_of(code, "<terminal>") }
+}
+
+priv fn live_scan(root: std.os.DirFd, base: str, progress: Progress, mut keys: Keys) -> Scan
+    needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.os.Errno, std.sys.IoError }
+{
+    let done = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move done)
+    let prefix = "${REDRAW}\r\n  npmassacre   Scanning ${display_path(base)}\r\n\r\n  "
+    draw("${prefix}q quit")?
+    scope {
+        let job = fork {
+            defer done.notify_all()
+            discover(root, progress)?
+        }
+        let last = std.u64.MAX
+        while !done.wait_timeout(60_000_000) {
+            if quit(key(mut keys, 0)) {
+                progress.stopped.store(true, .Relaxed)
+                break
+            }
+            let n = progress.found.load(.Relaxed)
+            if last != n {
+                let line = "${prefix}$n found   ·   q quit"
+                if std.os.term_exit_write_bounded(1, line, 2000) != 0 {
+                    progress.stopped.store(true, .Relaxed)
+                    break
+                }
+                last = n
+            }
+        }
+        job.join()?
+    }
+}
+
+priv fn clip(s: str, width: u64) -> str {
+    if std.text.str_width(s) <= width { return s.clone() }
+    if width == 0 { return "" }
+    let at = s.len()
+    let remaining = width - 1
+    while at > 0 {
+        let prev = std.text.prev_grapheme(s, at)
+        let cluster: view str = s[prev..at]
+        let w = std.text.grapheme_width(cluster)
+        if w > remaining { break }
+        remaining -= w
+        at = prev
+    }
+    "…${s[at..]}"
+}
+
+priv fn frame(base: str, items: Vec<Target>, cursor: u64, page: u64, width: u64, sizes: bool, color: bool) -> str {
+    let accent = if color { "\x1b[1;91m" } else { "" }
+    let dim = if color { "\x1b[2m" } else { "" }
+    let reset = if color { "\x1b[0m" } else { "" }
+    let total: u64 = 0
+    let partial = false
+    let chosen: u64 = 0
+    let count: u64 = 0
+    for item in items {
+        let n = item.size ?? 0
+        partial = partial || item.size.is_none()
+        total += n
+        if item.marked {
+            count += 1
+            chosen += n
+        }
+    }
+    let summary = if !sizes { "" } else if partial { "   partial" } else { "   ${human(total)}" }
+    let out = "${REDRAW}\r\n  ${accent}npmassacre${reset}   ${items.len()} found$summary\r\n"
+    out.push("  $dim${clip(base, width - 3)}$reset\r\n\r\n")
+    let start = cursor / page * page
+    let end = std.num.min(items.len(), start + page)
+    for i in start..end {
+        let item = items[i]
+        let active = i == cursor
+        out.push(if active { " $accent› " } else { "   " })
+        out.push(if !item.error.is_empty() { "[!] " } else if item.marked { "[x] " } else { "[ ] " })
+        if sizes {
+            let size = if item.size is .Some(n) { human(n) } else { "unknown" }
+            std.text.push_pad_start(mut out, size, 11, std.text.Char(' '))
+            out.push("  ")
+        }
+        let path = display_path(target_path(item, ""))
+        out.push(clip(path, width - (if sizes { 21 } else { 8 })))
+        out.push("$reset\r\n")
+    }
+    let marked = if sizes && count > 0 { " · ${human(chosen)}" } else { "" }
+    out.push("\r\n  ${cursor + 1}/${items.len()}    $accent$count selected$marked$reset\r\n")
+    if width >= 63 {
+        out.push("  ↑↓ move   space mark   a all   enter review   q quit")
+    } else {
+        out.push("  ↑↓  space mark  enter review  q quit")
+    }
+    out
+}
+
+priv fn choose(base: str, mut items: Vec<Target>, sizes: bool, color: bool, mut keys: Keys) -> bool
+    needs { std.os.Libc } fails { std.sys.IoError }
+{
+    let cursor: u64 = 0
+    let path = display_path(base)
+    let refresh = true
+    let last_cols: u16 = 0
+    let last_rows: u16 = 0
+    loop {
+        let ws = std.os.term_winsize(1) ?? std.sys.Winsize { rows: 24, cols: 80, x_pixels: 0, y_pixels: 0 }
+        let width = if ws.cols == 0 { 80u64 } else { ws.cols.to_u64() }
+        let height = if ws.rows == 0 { 24u64 } else { ws.rows.to_u64() }
+        refresh = refresh || ws.cols != last_cols || ws.rows != last_rows || std.os.term_exit_take_resumed() != 0
+        last_cols = ws.cols
+        last_rows = ws.rows
+        if width < 40 || height < 10 {
+            if refresh { draw("${REDRAW}Resize to 40×10 or press q")? }
+            refresh = false
+            if quit(key(mut keys, 300)) { return false }
+            continue
+        }
+        let page = height - 8
+        if refresh { draw(frame(path, items, cursor, page, width, sizes, color))? }
+        let k = key(mut keys, 300)
+        refresh = k != 0
+        if quit(k) { return false }
+        if k == 'j' || k == terminal.KEY_DOWN { cursor = std.num.min(items.len() - 1, cursor + 1) }
+        else if k == 'k' || k == terminal.KEY_UP { cursor = cursor.saturating_sub(1) }
+        else if k == 'g' || k == terminal.KEY_HOME { cursor = 0 }
+        else if k == 'G' || k == terminal.KEY_END { cursor = items.len() - 1 }
+        else if k == terminal.KEY_PAGE_UP { cursor = cursor.saturating_sub(page) }
+        else if k == terminal.KEY_PAGE_DOWN { cursor = std.num.min(items.len() - 1, cursor + page) }
+        else if k == ' ' && items[cursor].error.is_empty() {
+            items[cursor].marked = !items[cursor].marked
+        } else if k == 'a' {
+            let select = items.any { item => item.error.is_empty() && !item.marked }
+            for item in mut items { item.marked = select && item.error.is_empty() }
+        } else if k == terminal.KEY_ENTER && (items.any { item => item.marked }) {
+            return true
+        }
+    }
+}
+
+priv fn interactive(root: std.os.DirFd, base: str, sizes: bool, color: bool, mut scan: Scan) -> bool
+    needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno }
+{
+    let code = std.os.term_exit_enter_raw(0, 1)
+    if code != 0 { fail std.sys.io_of(code, "<terminal>") }
+    defer {
+        let _ = std.os.term_leave(0)
+        let _ = std.os.term_exit_finish_for(1, 1)
+    }
+    let step = std.os.term_exit_step_for(1, 1, ENTER, LEAVE)
+    if step != 0 { fail std.sys.io_of(step, "<terminal>") }
+    let progress = Progress { sizes, interactive: true }
+    let keys = Keys {}
+    scan = live_scan(root, base, progress, mut keys)?
+    if progress.stopped.load(.Relaxed) {
+        scan.cancelled = true
+        return false
+    }
+    order(mut scan.found)
+    !scan.found.is_empty() && choose(base, mut scan.found, sizes, color, mut keys)?
+}

@@ -1,0 +1,68 @@
+namespace npmassacre
+
+priv fn human(n: u64) -> str {
+    if n < 1024 { return "$n B" }
+    let units = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+    let unit: u64 = 0
+    let step: u64 = 1024
+    while unit + 1 < units.len() && n / step >= 1024 {
+        unit += 1
+        step *= 1024
+    }
+    let tenth = (n / step) * 10 + ((n % step) * 10 + step / 2) / step
+    "${tenth / 10}.${tenth % 10} ${units[unit]}"
+}
+
+@derive(std.Json)
+priv struct Row {
+    path: str
+    size: Option<u64>
+}
+
+@derive(std.Json)
+priv struct Report {
+    results: Vec<Row>
+    total: Option<u64>
+    scan_ns: u64
+}
+
+priv fn report(base: str, scan: Scan, opts: Options, scan_ns: u64)
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let incomplete = !scan.warnings.is_empty()
+    let out = ""
+    let rows: Vec<Row> = []
+    let total: u64 = 0
+    let unknown: u64 = 0
+    for item in scan.found {
+        let path = target_path(item, base)
+        if item.size is .Some(n) { total += n } else { unknown += 1 }
+        if opts.json {
+            rows.push(Row { path: move path, size: item.size })
+        } else {
+            if !opts.no_size {
+                let size = if item.size is .Some(n) { human(n) } else { "unknown" }
+                std.text.push_pad_start(mut out, size, 11, std.text.Char(' '))
+                out.push("  ")
+            }
+            out.push(display_path(path))
+            out.push("\n")
+        }
+    }
+    if opts.json {
+        let sum: Option<u64> = if opts.no_size || incomplete { .None } else { .Some(total) }
+        out = std.json.encode(Report { results: move rows, total: sum, scan_ns })
+        out.push("\n")
+    } else if scan.found.is_empty() {
+        let message = if incomplete { "Scan incomplete" } else { "No node_modules found" }
+        out = "$message in ${display_path(base)}\n"
+    } else if !opts.no_size {
+        let partial = if unknown > 0 { " · $unknown unknown" } else if incomplete { " · partial scan" } else { "" }
+        out.push("\n${scan.found.len()} found · ${human(total)} estimated$partial\n")
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn display_path(path: str) -> str {
+    std.text.escape_term_hazards(path.replace("\\", "\\\\"))
+}

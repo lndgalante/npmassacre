@@ -1,0 +1,81 @@
+namespace npmassacre
+
+@derive(cli.Command)
+@cli.Command(name: "npmassacre", version: "0.1.0",
+    about: "Find node_modules and choose which ones to remove.",
+    after_help: "In a terminal, move with ↑/↓ or j/k, mark with Space and review with Enter.\nType y and press Enter to confirm permanent removal. Press q to quit. Piped output is read-only.")
+priv struct Options {
+    @cli.Command(positional: true, help: "Directory to scan (default .)")
+    root: Option<str>
+    @cli.Command(short: "d", help: "Alternative to the positional directory")
+    directory: Option<str>
+    @cli.Command(short: "l", alias: "dry-run", help: "List results without deleting anything")
+    list: bool
+    @cli.Command(help: "Print read-only JSON with sizes in bytes")
+    json: bool
+    @cli.Command(help: "Skip size calculation")
+    no_size: bool
+}
+
+priv fn run(opts: Options, path: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, walk.DarwinBulkSys, std.tasks.Tasks }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let base = std.path.resolve(path)?
+    let started = std.perf.now_ns()
+    let root = std.os.DirFd.open_path_bytes(path, false)?
+    defer root.close_quiet()
+    let tty = !opts.list && !opts.json && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+        && (std.sys.Env.var("TERM") ?? "") != "dumb"
+    let scan = Scan {}
+    let review = false
+    if tty {
+        // The raw-mode guard installs its SIGTERM cleanup only for the
+        // default disposition. Clear inherited action flags before entry.
+        let prior = std.sys.ProcSys.signal(std.os.SIGTERM, std.os.SIG_DFL)
+        if prior == std.os.SIG_IGN { let _ = std.sys.ProcSys.signal(std.os.SIGTERM, prior) }
+        review = interactive(root, base, !opts.no_size, std.sys.Env.var("NO_COLOR").is_none(), mut scan)?
+    } else {
+        scan = discover(root, Progress { sizes: !opts.no_size })?
+        order(mut scan.found)
+    }
+    let elapsed = std.perf.now_ns() - started
+    for item in scan.found {
+        if !item.error.is_empty() {
+            scan.warnings.push("${target_path(item, "")} (${item.error})")
+        }
+    }
+    for warning in scan.warnings {
+        std.sys.Stdio.eprintln("npmassacre skipped ${display_path(warning)}")
+    }
+    if review {
+        if !confirm(root, base, scan.found, !opts.no_size)? { return 1 }
+    } else if !tty || (scan.found.is_empty() && !scan.cancelled) {
+        report(base, scan, opts, elapsed)?
+    }
+    if scan.warnings.is_empty() { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let opts = cli.parse_bytes<Options>(std.os.args_bytes()) catch { u => return cli.report(u) }
+    if opts.root.is_some() && opts.directory.is_some() {
+        std.sys.Stdio.eprintln("npmassacre needs just one directory")
+        return 2
+    }
+    let path = std.path.trim_dir_in(.Posix, opts.root ?? opts.directory ?? ".")
+    provide { std.os.Libc, std.sys.ProcSys, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        try {
+            run(opts, path)?
+        } catch {
+            std.os.Errno { code } => {
+                let reason = std.os.Errno { code }.message()
+                std.sys.Stdio.eprintln("npmassacre cannot scan ${display_path(path)} ($reason)")
+                1
+            }
+            std.sys.IoError { kind, path: name } => {
+                std.sys.Stdio.eprintln("npmassacre ${display_path(name)} (${kind.message()})")
+                1
+            }
+        }
+    }
+}

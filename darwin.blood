@@ -1,0 +1,43 @@
+namespace npmassacre
+
+// Fetch names and allocated bytes together. Never use logical file length
+// as a substitute for allocation size on sparse files.
+priv fn bulk_usage(dir: std.os.DirFd, depth: u64, progress: Progress, mut buffers: Vec<std.bytes.Bytes>) -> u64
+    needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno }
+{
+    if depth >= DEPTH_LIMIT { fail std.os.Errno { code: std.os.ELOOP } }
+    if buffers.len() <= depth { buffers.push(std.bytes.Bytes.new()) }
+    let total: u64 = 0
+    loop {
+        if progress.stopped.load(.Relaxed) { return 0 }
+        let count = walk.bulk_read_dir_chunk(dir, .Identity, mut buffers[depth], 32768)?
+        if count == 0 { return total }
+        let at: u64 = 0
+        for _ in 0..count.to_u64() {
+            match walk.bulk_decode_rec(buffers[depth], at, 0) {
+                .DotSkip { rec_end } => at = rec_end
+                .Entry { rec_end, entry_err, has_objtype, objtype, mnt_status, noff, raw_len, ret_file, dsize, .. } => {
+                    if entry_err != 0 { fail std.os.Errno { code: entry_err } }
+                    if !has_objtype { fail std.os.Errno { code: std.os.ENOTSUP } }
+                    match walk.darwin_objtype_kind(objtype) {
+                        .Dir => {
+                            if (mnt_status & 1) != 0 { fail std.os.Errno { code: std.os.EXDEV } }
+                            let child = dir.open_dir_at_nofollow_in(buffers[depth], noff, raw_len)?
+                            defer child.close_quiet()
+                            total += 4096 + bulk_usage(child, depth + 1, progress, mut buffers)?
+                        }
+                        .File => {
+                            if (ret_file & walk.DARWIN_ATTR_FILE_ALLOCSIZE) == 0 {
+                                fail std.os.Errno { code: std.os.ENOTSUP }
+                            }
+                            total += dsize
+                        }
+                        _ => {}
+                    }
+                    at = rec_end
+                }
+                _ => fail std.os.Errno { code: std.os.EIO }
+            }
+        }
+    }
+}

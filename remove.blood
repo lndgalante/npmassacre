@@ -1,0 +1,120 @@
+namespace npmassacre
+
+// Only descend through single names from the scan. O_NOFOLLOW protects the
+// last component of an open, so never pass a multi-component relative path.
+priv fn open_project(root: std.os.DirFd, project: str) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    if project.is_empty() { return root.open_dir_at_nofollow(".")? }
+    let end = project.find("/") ?? project.len()
+    let name = project[..end]
+    if name == "." || name == ".." || name.is_empty() || name == MODULES {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let child = root.open_dir_at_nofollow(name)?
+    if end == project.len() { return move child }
+    defer child.close_quiet()
+    open_project(child, project[end + 1..])?
+}
+
+// Delete relative to the verified open directory. A link inside node_modules
+// is unlinked as a leaf, including when its target is another directory.
+priv fn clear_directory(dir: std.os.DirFd, device: u64, depth: u64, mut buffers: Vec<std.bytes.Bytes>)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    if depth >= DEPTH_LIMIT { fail std.os.Errno { code: std.os.ELOOP } }
+    if buffers.len() <= depth { buffers.push(std.bytes.Bytes.new()) }
+    let cur = std.os.DirCursor.new()
+    while cur.next(dir, mut buffers[depth], 16384)? is .Some(entry) {
+        let off = entry.name_off
+        let len = entry.name_len
+        let is_dir = entry.dtype == DT_DIR
+        if entry.dtype == DT_UNKNOWN {
+            let st = std.sys.stat_of(0, 0)
+            dir.fstatat_in(buffers[depth], off, len, mut st, std.os.AT_SYMLINK_NOFOLLOW)?
+            is_dir = std.sys.stat_meta(st).kind == .Dir
+        }
+        if is_dir {
+            let child = dir.open_dir_at_nofollow_in(buffers[depth], off, len)?
+            defer child.close_quiet()
+            if std.sys.stat_dev(child.borrow().fstat()?) != device {
+                fail std.os.Errno { code: std.os.EXDEV }
+            }
+            clear_directory(child, device, depth + 1, mut buffers)?
+        }
+        let flags = if is_dir { std.os.AT_REMOVEDIR } else { 0 }
+        dir.unlink_at_in(buffers[depth], off, len, flags)?
+    }
+}
+
+priv fn remove_one(root: std.os.DirFd, base: str, item: Target)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    if !item.marked || !item.error.is_empty() { fail std.os.Errno { code: std.os.EINVAL } }
+    let .Some(id) = item.id else { fail std.os.Errno { code: std.os.EINVAL } }
+    let live = std.sys.stat_meta(std.os.lstat_bytes(base)?).file_id()
+    if live.is_none() || live != std.sys.stat_meta(root.borrow().fstat()?).file_id() {
+        fail std.os.Errno { code: std.os.EAGAIN }
+    }
+    let parent = open_project(root, item.project)?
+    defer parent.close_quiet()
+    let dir = parent.open_dir_at_nofollow(MODULES)?
+    defer dir.close_quiet()
+    let meta = std.sys.stat_meta(dir.borrow().fstat()?)
+    if meta.file_id() != item.id || meta.changed.ns != item.changed {
+        fail std.os.Errno { code: std.os.EAGAIN }
+    }
+    if std.sys.stat_dev(parent.borrow().fstat()?) != id.dev {
+        fail std.os.Errno { code: std.os.EXDEV }
+    }
+    let buffers: Vec<std.bytes.Bytes> = []
+    clear_directory(dir, id.dev, 0, mut buffers)?
+    // Its change time now reflects our own unlinks. Check identity again
+    // before removing the name from the project.
+    let st = parent.fstatat(MODULES, std.os.AT_SYMLINK_NOFOLLOW)?
+    if std.sys.stat_meta(st).file_id() != item.id { fail std.os.Errno { code: std.os.EAGAIN } }
+    parent.unlink_at(MODULES, std.os.AT_REMOVEDIR)?
+}
+
+priv fn confirm(root: std.os.DirFd, base: str, items: Vec<Target>, sizes: bool) -> bool
+    needs { std.os.Libc, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let selection = ""
+    let count: u64 = 0
+    let total: u64 = 0
+    for item in items {
+        if !item.marked { continue }
+        count += 1
+        total += item.size ?? 0
+        selection.push("  ${display_path(target_path(item, base))}\n")
+    }
+    if count == 0 { return true }
+    let estimate = if sizes { " (${human(total)})" } else { "" }
+    std.sys.Stdio.write_out("${selection}\nPermanently delete $count selected$estimate? [y/N] ")?
+    let input = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in_max(mut input, 16)?
+    let answer = input.to_str() ?? ""
+    if answer != "y\n" && answer != "Y\n" {
+        std.sys.Stdio.write_out("Cancelled. No folders removed.\n")?
+        return true
+    }
+
+    let removed: u64 = 0
+    let bytes: u64 = 0
+    for item in items {
+        if !item.marked { continue }
+        try {
+            remove_one(root, base, item)?
+            removed += 1
+            bytes += item.size ?? 0
+        } catch {
+            e => {
+                let reason = if e.code == std.os.EAGAIN { "folder changed since scan" } else { e.message() }
+                std.sys.Stdio.eprintln("Could not remove ${display_path(target_path(item, ""))} ($reason)")
+            }
+        }
+    }
+    let saved = if sizes { " · ${human(bytes)} estimated" } else { "" }
+    std.sys.Stdio.write_out("Removed $removed of $count$saved\n")?
+    removed == count
+}

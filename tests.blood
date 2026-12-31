@@ -1,0 +1,119 @@
+namespace npmassacre
+
+test "default command and read-only flags" {
+    let opts = cli.parse<Options>([])?
+    assert opts.root.is_none() && opts.directory.is_none()
+    assert !opts.list && !opts.json && !opts.no_size
+    let fast = cli.parse<Options>(["--no-size", "-d", "dir with spaces", "--dry-run"])?
+    assert fast.directory == .Some("dir with spaces") && fast.no_size && fast.list
+    assert (try cli.parse<Options>(["--delete-all"])).is_err()
+}
+
+test "display binary sizes without floating point" {
+    assert human(0) == "0 B"
+    assert human(1023) == "1023 B"
+    assert human(1024) == "1.0 KiB"
+    assert human(1572864) == "1.5 MiB"
+    assert human(1073741824) == "1.0 GiB"
+    assert human(std.u64.MAX) == "16.0 EiB"
+}
+
+test "paths occupy one line and cannot send terminal controls" {
+    assert display_path("a\nb") == "a\\nb"
+    assert display_path("a\nb") != display_path("a\\nb")
+    assert display_path("\x1b[H") == "\\x1b[H"
+    assert clip("a/東京", 5) == "…東京"
+    assert clip("é😊", 3) == "é😊"
+    assert clip("abc", 0) == ""
+}
+
+test "scan outermost targets only, sort ties, and never follow links" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        for p in ["b", "a", "c", ".git", ".npm", "example.app", "a/node_modules/dep"] {
+            std.sys.Fs.make_dir_all(temp.join("$p/node_modules")?)?
+        }
+        std.sys.Fs.symlink(temp.path(), temp.join("loop")?)?
+        std.sys.Fs.symlink(temp.path(), temp.join("b/node_modules/loop")?)?
+        std.sys.Fs.make_dir_all(temp.join("d")?)?
+        std.sys.Fs.symlink(temp.join("a/node_modules")?, temp.join("d/node_modules")?)?
+        let root = std.os.DirFd.open_dir(temp.path())?
+        defer root.close_quiet()
+        let scan = discover(root, Progress {})?
+        assert scan.warnings.is_empty()
+        assert scan.found.len() == 3
+        order(mut scan.found)
+        assert scan.found[0].project == "a"
+        assert scan.found[0].size == .Some(8192)
+        assert scan.found[1].project == "b"
+        assert scan.found[1].size == .Some(0)
+        assert scan.found[2].project == "c"
+    }
+}
+
+test "refuse traversal and do not delete a replacement directory" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let modules = temp.join(MODULES)?
+        std.sys.Fs.make_dir_all(modules)?
+        let root = std.os.DirFd.open_dir(temp.path())?
+        defer root.close_quiet()
+        let scan = discover(root, Progress { sizes: false, interactive: true })?
+        assert scan.found.len() == 1
+        assert scan.found[0].size.is_none()
+        assert (try remove_one(root, temp.path(), scan.found[0])).is_err()
+        scan.found[0].marked = true
+        std.sys.Fs.rename(modules, temp.join("old")?)?
+        std.sys.Fs.make_dir_all(modules)?
+        assert (try remove_one(root, temp.path(), scan.found[0])).is_err()
+        assert std.sys.Fs.exists(modules)?
+        for bad in ["..", ".", "/tmp", "../node_modules"] {
+            scan.found[0].project = bad.clone()
+            assert (try remove_one(root, temp.path(), scan.found[0])).is_err()
+        }
+        assert std.sys.Fs.exists(temp.join("old")?)?
+    }
+}
+
+test "batch and portable size walks agree on wide trees with symlinks" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        for i in 0..128 {
+            std.sys.Fs.make_dir_all(temp.join("dep-$i/lib")?)?
+            std.sys.write_text(temp.join("dep-$i/lib/index.js")?, "export default $i")?
+        }
+        std.sys.Fs.symlink(temp.path(), temp.join("link")?)?
+        let a = std.os.DirFd.open_dir(temp.path())?
+        defer a.close_quiet()
+        let b = std.os.DirFd.open_dir(temp.path())?
+        defer b.close_quiet()
+        let c = std.os.DirFd.open_dir(temp.path())?
+        defer c.close_quiet()
+        let buffers: Vec<std.bytes.Bytes> = []
+        let progress = Progress {}
+        let baseline = usage(a, 0, progress, mut buffers)?
+        assert baseline >= 256 * 4096
+        let scratch: Vec<std.bytes.Bytes> = []
+        assert measure(b, progress, mut scratch)? == baseline
+        assert parallel_usage(c, progress, true, mut scratch)? == baseline
+    }
+}
+
+test "non-interactive targets cannot authorize removal" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let modules = temp.join(MODULES)?
+        std.sys.Fs.make_dir_all(modules)?
+        let root = std.os.DirFd.open_dir(temp.path())?
+        defer root.close_quiet()
+        let scan = discover(root, Progress {})?
+        assert scan.found.len() == 1
+        scan.found[0].marked = true
+        assert (try remove_one(root, temp.path(), scan.found[0])).is_err()
+        assert std.sys.Fs.exists(modules)?
+    }
+}

@@ -1,0 +1,11 @@
+.blood/
+.tools/
+__pycache__/
+/npmassacre
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj

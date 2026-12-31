@@ -1,0 +1,111 @@
+namespace npmassacre
+
+// None means a directory whose children still need to be counted.
+priv fn leaf_bytes(dir: std.os.DirFd, buf: std.bytes.Bytes, entry: std.os.RawDirent) -> Option<u64>
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    if entry.dtype == DT_LNK { return .Some(0) }
+    if entry.dtype == DT_DIR { return .None }
+    let st = std.sys.stat_of(0, 0)
+    dir.fstatat_in(buf, entry.name_off, entry.name_len, mut st, std.os.AT_SYMLINK_NOFOLLOW)?
+    let kind = std.sys.stat_meta(st).kind
+    if kind == .Dir { return .None }
+    let blocks = std.sys.stat_blocks(st)
+    if kind == .Symlink || blocks <= 0 { return .Some(0) }
+    .Some(blocks.to_u64() * 512)
+}
+
+// Like npkill, estimate allocated bytes from 512-byte blocks plus one 4 KiB
+// allowance per subdirectory. Reuse one kernel buffer per active depth.
+priv fn usage(dir: std.os.DirFd, depth: u64, progress: Progress, mut buffers: Vec<std.bytes.Bytes>) -> u64
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    if progress.stopped.load(.Relaxed) { return 0 }
+    if depth >= DEPTH_LIMIT { fail std.os.Errno { code: std.os.ELOOP } }
+    if buffers.len() <= depth { buffers.push(std.bytes.Bytes.new()) }
+    let cur = std.os.DirCursor.new()
+    let total: u64 = 0
+    while cur.next(dir, mut buffers[depth], 16384)? is .Some(entry) {
+        if leaf_bytes(dir, buffers[depth], entry)? is .Some(bytes) {
+            total += bytes
+            continue
+        }
+        let child = dir.open_dir_at_nofollow_in(buffers[depth], entry.name_off, entry.name_len)?
+        defer child.close_quiet()
+        total += 4096 + usage(child, depth + 1, progress, mut buffers)?
+    }
+    total
+}
+
+priv fn measure(dir: std.os.DirFd, progress: Progress, mut buffers: Vec<std.bytes.Bytes>) -> u64
+    needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno }
+{
+    if std.os.target() is .MacOs {
+        return bulk_usage(dir, 0, progress, mut buffers) catch {
+            std.os.Errno { code } if code == std.os.ENOTSUP || code == std.os.EINVAL => {
+                // Never mix getattrlistbulk and getdirentries on the same fd.
+                let fresh = dir.open_dir_at_nofollow(".")?
+                defer fresh.close_quiet()
+                usage(fresh, 0, progress, mut buffers)?
+            }
+            _ => ?
+        }
+    }
+    usage(dir, 0, progress, mut buffers)?
+}
+
+priv fn size_group(
+    dir: std.os.DirFd, names: Vec<Vec<u8>>, next: std.sync.Atomic<u64>,
+    progress: Progress, mut buffers: Vec<std.bytes.Bytes>
+) -> u64 needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno } {
+    let total: u64 = 0
+    while !progress.stopped.load(.Relaxed) {
+        let i = next.fetch_add(1, .Relaxed)
+        if i >= names.len() { break }
+        let child = dir.open_dir_at_nofollow_bytes(names[i])?
+        defer child.close_quiet()
+        total += 4096 + measure(child, progress, mut buffers)?
+    }
+    total
+}
+
+// Large installs can dominate the entire scan. Distribute package directories
+// over the same pool and use one set of walk buffers per worker.
+priv fn parallel_usage(
+    dir: std.os.DirFd, progress: Progress, top: bool, mut buffers: Vec<std.bytes.Bytes>
+) -> u64
+    needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.os.Errno }
+{
+    let names: Vec<Vec<u8>> = []
+    let buf = std.bytes.Bytes.new()
+    let cur = std.os.DirCursor.new()
+    let total: u64 = 0
+    while cur.next(dir, mut buf, 8192)? is .Some(entry) {
+        if progress.stopped.load(.Relaxed) { return 0 }
+        if leaf_bytes(dir, buf, entry)? is .Some(bytes) {
+            total += bytes
+            continue
+        }
+        let name = buf.view_range(entry.name_off, entry.name_off + entry.name_len)
+        // pnpm and Bun often put almost all packages in a single store.
+        if top && (name == b".pnpm" || name == b".bun") {
+            let store = dir.open_dir_at_nofollow_bytes(name)?
+            defer store.close_quiet()
+            total += 4096 + parallel_usage(store, progress, false, mut buffers)?
+        } else {
+            names.push(name.to_vec())
+        }
+    }
+    if names.is_empty() { return total }
+    let next = std.sync.Atomic.new(0u64)
+    let threshold: u64 = if top { 96 } else { 16 }
+    if names.len() < threshold {
+        return total + size_group(dir, names, next, progress, mut buffers)?
+    }
+    let sizes = std.tasks.run_workers(WORKERS) { _ =>
+        let scratch: Vec<std.bytes.Bytes> = []
+        try size_group(dir, names, next, progress, mut scratch)
+    }
+    for size in sizes { total += size? }
+    total
+}

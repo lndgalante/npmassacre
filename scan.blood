@@ -1,0 +1,174 @@
+namespace npmassacre
+
+priv const MODULES: str = "node_modules"
+priv const DEPTH_LIMIT: u64 = 256
+priv const WORKERS: u64 = 5
+priv const DT_UNKNOWN: u8 = 0
+priv const DT_DIR: u8 = 4
+priv const DT_LNK: u8 = 10
+
+priv struct Target {
+    project: str
+    id: Option<std.sys.FileId> = .None
+    changed: i64 = 0
+    size: Option<u64> = .None
+    error: str = ""
+    marked: bool = false
+}
+
+priv fn target_path(item: Target, base: str) -> str {
+    std.path.join(std.path.join(base, item.project), MODULES)
+}
+
+priv struct Progress {
+    sizes: bool = true
+    interactive: bool = false
+    found: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    stopped: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+}
+
+// Keep the live directory cursors and size walk separate so a worker can
+// reuse its buffers across an entire sequence of projects.
+priv struct Scratch {
+    dirs: Vec<std.bytes.Bytes> = []
+    sizes: Vec<std.bytes.Bytes> = []
+}
+
+priv struct Scan {
+    found: Vec<Target> = []
+    warnings: Vec<str> = []
+    cancelled: bool = false
+}
+
+priv fn ignored(name: str) -> bool {
+    match name {
+        ".git" | ".hg" | ".svn" | ".fossil" | ".Trash" | ".Trashes" |
+        ".Spotlight-V100" | ".fseventsd" | ".cache" | ".deno" |
+        ".npm" | ".pnpm-store" | ".yarn" | ".bun" | ".nvm" | ".volta" |
+        ".asdf" | ".rustup" | ".venv" | ".vscode" | ".vscode-server" |
+        ".idea" | ".rbenv" | ".pyenv" | ".rvm" | "__pycache__" => true
+        _ => name.ends_with(".app")
+    }
+}
+
+// Skip ordinary files using d_type before decoding or allocating their names.
+// Some filesystems return DT_UNKNOWN, which needs a non-following stat.
+priv fn next_dir(dir: std.os.DirFd, mut cur: std.os.DirCursor, mut buf: std.bytes.Bytes) -> Option<str>
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    while cur.next(dir, mut buf, 8192)? is .Some(entry) {
+        if entry.dtype != DT_DIR && entry.dtype != DT_UNKNOWN { continue }
+        let raw = buf.view_range(entry.name_off, entry.name_off + entry.name_len)
+        let name = std.bytes.to_str(raw) catch { std.Malformed { .. } => continue }
+        if ignored(name) { continue }
+        if entry.dtype == DT_UNKNOWN {
+            let st = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?
+            if std.sys.stat_meta(st).kind != .Dir { continue }
+        }
+        return .Some(move name)
+    }
+    .None
+}
+
+priv fn record(
+    dir: std.os.DirFd, project: str, progress: Progress,
+    mut scan: Scan, mut buffers: Vec<std.bytes.Bytes>
+) needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let item = Target { project: project.clone() }
+    if progress.interactive {
+        let _ = progress.found.fetch_add(1, .Relaxed)
+    }
+    // A read-only path listing can stop at the directory entry. Only the
+    // picker needs a fingerprint to validate again after confirmation.
+    try {
+        if progress.sizes {
+            let child = dir.open_dir_at_nofollow(MODULES)?
+            defer child.close_quiet()
+            if progress.interactive { identify(child.borrow().fstat()?, mut item)? }
+            item.size = .Some(parallel_usage(child, progress, true, mut buffers)?)
+        } else if progress.interactive {
+            identify(dir.fstatat(MODULES, std.os.AT_SYMLINK_NOFOLLOW)?, mut item)?
+        }
+    } catch {
+        e => { item.error = e.message() }
+    }
+    scan.found.push(move item)
+}
+
+priv fn identify(st: std.sys.CStat, mut item: Target) fails { std.os.Errno } {
+    let meta = std.sys.stat_meta(st)
+    if meta.kind != .Dir || meta.file_id().is_none() { fail std.os.Errno { code: std.os.EIO } }
+    item.id = meta.file_id()
+    item.changed = meta.changed.ns
+}
+
+priv fn inspect(
+    dir: std.os.DirFd, project: str, name: str, depth: u64, progress: Progress,
+    mut scan: Scan, mut scratch: Scratch
+) needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    if progress.stopped.load(.Relaxed) { return }
+    if name == MODULES {
+        record(dir, project, progress, mut scan, mut scratch.sizes)
+        return
+    }
+    let path = std.path.join(project, name)
+    if depth >= DEPTH_LIMIT {
+        scan.warnings.push("$path (scan depth exceeds $DEPTH_LIMIT directories)")
+        return
+    }
+    try {
+        let sub = dir.open_dir_at_nofollow(name)?
+        defer sub.close_quiet()
+        if scratch.dirs.len() <= depth { scratch.dirs.push(std.bytes.Bytes.new()) }
+        let cur = std.os.DirCursor.new()
+        while next_dir(sub, mut cur, mut scratch.dirs[depth])? is .Some(leaf) {
+            if progress.stopped.load(.Relaxed) { break }
+            inspect(sub, path, leaf, depth + 1, progress, mut scan, mut scratch)
+        }
+    } catch {
+        e => scan.warnings.push("$path (${e.message()})")
+    }
+}
+
+priv fn discover(root: std.os.DirFd, progress: Progress) -> Scan
+    needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.os.Errno }
+{
+    let dirs: Vec<str> = []
+    let cur = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    while next_dir(root, mut cur, mut buf)? is .Some(name) {
+        if progress.stopped.load(.Relaxed) { return Scan {} }
+        dirs.push(move name)
+    }
+    let scan = Scan {}
+    if dirs.len() < 4 {
+        let scratch = Scratch { dirs: [move buf] }
+        for name in dirs { inspect(root, "", name, 0, progress, mut scan, mut scratch) }
+        return scan
+    }
+    // Claim top-level subtrees dynamically. Limit contention on metadata I/O.
+    let next = std.sync.Atomic.new(0u64)
+    let parts = std.tasks.run_workers(std.num.min(dirs.len(), WORKERS)) { _ =>
+        let part = Scan {}
+        let scratch = Scratch {}
+        while !progress.stopped.load(.Relaxed) {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= dirs.len() { break }
+            inspect(root, "", dirs[i], 0, progress, mut part, mut scratch)
+        }
+        part
+    }
+    for part in move parts {
+        scan.found.append_move(move part.found)
+        scan.warnings.append_move(move part.warnings)
+    }
+    scan
+}
+
+priv fn order(mut items: Vec<Target>) {
+    items.sort_by { a, b =>
+        let x = a.size ?? 0
+        let y = b.size ?? 0
+        if x == y { std.text.cmp(a.project, b.project) } else { y.cmp(x) }
+    }
+}
