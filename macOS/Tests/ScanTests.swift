@@ -79,7 +79,8 @@ private final class Fixture {
     try tree.files.createSymbolicLink(at: tree.root.appendingPathComponent("loop"), withDestinationURL: tree.root)
     let scan = try Scan(root: tree.root.path, home: tree.root.path)
     #expect(scan.projects.map(\.path) == [main.path])
-    #expect(scan.projects.map(\.bytes) == [3 * 4096])
+    let expectedBytes: UInt64 = 3 * 4096
+    #expect(scan.projects.map(\.bytes) == [expectedBytes])
     #expect(scan.skipped == 0)
 }
 
