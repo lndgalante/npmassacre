@@ -1,0 +1,40 @@
+{
+  "name": "npmassacre",
+  "version": "0.1.0",
+  "description": "Fast, safe native CLI to find and remove node_modules directories",
+  "license": "MIT",
+  "homepage": "https://github.com/lndgalante/npmassacre#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lndgalante/npmassacre.git"
+  },
+  "bugs": {
+    "url": "https://github.com/lndgalante/npmassacre/issues"
+  },
+  "keywords": [
+    "node_modules",
+    "npkill",
+    "clean",
+    "disk-space",
+    "cli"
+  ],
+  "bin": {
+    "npmassacre": "bin/npmassacre.js"
+  },
+  "files": [
+    "bin/npmassacre.js"
+  ],
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ],
+  "optionalDependencies": {
+    "@lndgalante/npmassacre-darwin-arm64": "0.1.0",
+    "@lndgalante/npmassacre-linux-arm64": "0.1.0",
+    "@lndgalante/npmassacre-linux-x64": "0.1.0"
+  }
+}

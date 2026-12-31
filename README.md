@@ -2,11 +2,32 @@
 
 Find `node_modules` directories, see which ones take up the most space, and remove selected installations. Inspired by [npkill](https://github.com/zaldih/npkill), written in [Blood](https://blood-lang.org/). The native executable runs without Node.js.
 
+## Install
+
+**Homebrew** (macOS Apple silicon and Linux):
+
 ```sh
-./npmassacre ~/Developer                  # open the picker
-./npmassacre --list ~/Developer           # show sizes without the picker
-./npmassacre --list --no-size .           # find paths without entering node_modules
-./npmassacre --json .                     # machine-readable report
+brew install lndgalante/tap/npmassacre
+```
+
+**npm / npx** (downloads the native binary for your platform):
+
+```sh
+npx npmassacre
+npm install -g npmassacre
+```
+
+Installing via Homebrew or a release binary avoids Node's wrapper startup overhead (~40 ms vs ~2.3 ms native).
+
+**Prebuilt binaries**: download `macos-arm64`, `linux-arm64`, or `linux-x86_64` archives and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/lndgalante/npmassacre/releases).
+
+## Usage
+
+```sh
+npmassacre ~/Developer                  # open the picker
+npmassacre --list ~/Developer           # show sizes without the picker
+npmassacre --list --no-size .           # find paths without entering node_modules
+npmassacre --json .                     # machine-readable report
 ```
 
 The root defaults to the current directory. You can also pass it with `-d`. Piping input or output, setting `TERM=dumb`, or using `--list` (`-l`, `--dry-run`) or `--json` makes the command read-only.
